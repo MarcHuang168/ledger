@@ -1,0 +1,115 @@
+package store_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/MarcHuang168/ledger/internal/store"
+	"github.com/MarcHuang168/ledger/internal/testdb"
+)
+
+var ctx = context.Background()
+
+// pgError imitates a database error carrying a SQLSTATE code.
+type pgError struct{ state string }
+
+func (e *pgError) Error() string    { return "pg error " + e.state }
+func (e *pgError) SQLState() string { return e.state }
+
+func TestMigrateIsIdempotent(t *testing.T) {
+	db := testdb.New(t) // already migrated once
+
+	if err := store.Migrate(ctx, db); err != nil {
+		t.Fatalf("second Migrate: %v", err)
+	}
+	var applied int
+	if err := db.QueryRow(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		t.Fatal(err)
+	}
+	if applied != 1 {
+		t.Errorf("schema_migrations has %d rows, want 1", applied)
+	}
+}
+
+func TestInTxCommitsOnSuccessAndRollsBackOnError(t *testing.T) {
+	db := testdb.New(t)
+	insert := func(id string, fail error) error {
+		return store.InTx(ctx, db, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `INSERT INTO accounts (id, currency) VALUES ($1, 'USD')`, id); err != nil {
+				return err
+			}
+			return fail
+		})
+	}
+
+	if err := insert("acc_kept", nil); err != nil {
+		t.Fatal(err)
+	}
+	boom := errors.New("boom")
+	if err := insert("acc_dropped", boom); !errors.Is(err, boom) {
+		t.Fatalf("error = %v, want %v", err, boom)
+	}
+
+	var ids string
+	if err := db.QueryRow(ctx, `SELECT string_agg(id, ',') FROM accounts`).Scan(&ids); err != nil {
+		t.Fatal(err)
+	}
+	if ids != "acc_kept" {
+		t.Errorf("accounts = %q, want only acc_kept", ids)
+	}
+}
+
+func TestInTxRetriesDeadlocksAndSerializationFailures(t *testing.T) {
+	db := testdb.New(t)
+
+	for _, state := range []string{store.StateDeadlockDetected, store.StateSerializationFailure} {
+		calls := 0
+		err := store.InTx(ctx, db, func(tx pgx.Tx) error {
+			calls++
+			if calls < 3 {
+				return &pgError{state: state}
+			}
+			return nil
+		})
+		if err != nil || calls != 3 {
+			t.Errorf("state %s: err = %v after %d calls, want success on the 3rd call", state, err, calls)
+		}
+	}
+
+	// Other errors are returned immediately.
+	calls := 0
+	err := store.InTx(ctx, db, func(tx pgx.Tx) error {
+		calls++
+		return &pgError{state: store.StateUniqueViolation}
+	})
+	if err == nil || calls != 1 {
+		t.Errorf("err = %v after %d calls, want an error after 1 call", err, calls)
+	}
+
+	// A transaction that keeps deadlocking is given up on.
+	calls = 0
+	err = store.InTx(ctx, db, func(tx pgx.Tx) error {
+		calls++
+		return &pgError{state: store.StateDeadlockDetected}
+	})
+	if store.SQLState(err) != store.StateDeadlockDetected || calls != 3 {
+		t.Errorf("err = %v after %d calls, want a deadlock error after 3 calls", err, calls)
+	}
+}
+
+func TestSQLState(t *testing.T) {
+	db := testdb.New(t)
+
+	if got := store.SQLState(errors.New("plain")); got != "" {
+		t.Errorf("SQLState(plain error) = %q, want empty", got)
+	}
+	// A real error from the server: duplicate primary key.
+	db.Exec(ctx, `INSERT INTO accounts (id, currency) VALUES ('acc_1', 'USD')`)
+	_, err := db.Exec(ctx, `INSERT INTO accounts (id, currency) VALUES ('acc_1', 'USD')`)
+	if got := store.SQLState(err); got != store.StateUniqueViolation {
+		t.Errorf("SQLState(duplicate key) = %q, want %q", got, store.StateUniqueViolation)
+	}
+}

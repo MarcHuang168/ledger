@@ -1,0 +1,27 @@
+# `docker compose up -d --wait db` starts only PostgreSQL (for tests, the
+# chaos harness and running the server from source).
+# `docker compose up --build` starts PostgreSQL and the ledger server.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: ledger
+    ports:
+      - "${LEDGER_DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ledger"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  server:
+    build: .
+    environment:
+      DATABASE_URL: postgres://postgres:postgres@db:5432/ledger?sslmode=disable
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy

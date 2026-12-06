@@ -1,0 +1,174 @@
+# ledger
+
+An idempotent double-entry ledger service in Go and PostgreSQL.
+
+It does one thing: move money between accounts so that the books stay correct
+when clients retry, when requests race each other, and when the server is
+killed in the middle of a transfer. The repository contains the service and the
+tools that try to break it.
+
+```
+client ──► HTTP API ──► idempotency layer ──► ledger core ──► PostgreSQL
+                         (one database transaction covers both)
+```
+
+## What it guarantees
+
+| # | Invariant | Enforced by |
+|---|-----------|-------------|
+| 1 | Every transaction has at least two entries and they sum to zero | Go code, and a deferred constraint trigger that runs at `COMMIT` |
+| 2 | Transactions and entries are never updated or deleted; a mistake is fixed by a reversal, and a transaction can be reversed once | Triggers that reject `UPDATE`/`DELETE`/`TRUNCATE`; `UNIQUE (reverses_id)` |
+| 3 | An account's balance equals the sum of its entries | Balance and entries are written in the same database transaction; reconciliation recomputes it |
+| 4 | An account that may not go negative never does | Row lock + balance check in Go; `CHECK` constraint in the schema |
+| 5 | A request retried with the same `Idempotency-Key` is executed once and gets the first response back | Idempotency record committed in the same database transaction as the ledger write |
+
+Invariants 1, 2 and 4 hold even for a client that bypasses the service and
+writes SQL by hand. The tests in `internal/ledger/schema_test.go` do exactly
+that.
+
+## Quick start
+
+Requires Go and Docker.
+
+```sh
+make db          # PostgreSQL 16 in Docker
+make run         # server on :8080 (applies the schema on startup)
+```
+
+```sh
+# A funding account (may go negative) and a customer account.
+curl -s -X POST localhost:8080/accounts -d '{"name":"funding","currency":"USD","allow_negative":true}'
+curl -s -X POST localhost:8080/accounts -d '{"name":"alice","currency":"USD"}'
+
+# Move $10.00. Amounts are integers in minor units (cents).
+curl -s -X POST localhost:8080/transfers \
+  -H 'Idempotency-Key: 6f1c1a52-fund-alice' \
+  -d '{"from_account_id":"acc_...","to_account_id":"acc_...","amount":1000,"currency":"USD"}'
+
+# Send the same request again: same response, header "Idempotent-Replayed: true",
+# and the money has moved once.
+```
+
+## API
+
+| Method | Path | Notes |
+|--------|------|-------|
+| `POST` | `/accounts` | Body: `name`, `currency`, `allow_negative`. `Idempotency-Key` optional. |
+| `GET`  | `/accounts/{id}` | |
+| `GET`  | `/accounts/{id}/balance` | |
+| `GET`  | `/accounts/{id}/entries?limit=&cursor=` | Newest first, keyset pagination. |
+| `POST` | `/transfers` | Body: `from_account_id`, `to_account_id`, `amount`, `currency`, `description`. `Idempotency-Key` required. |
+| `POST` | `/transactions` | Body: `description`, `entries` (2 to 100 of `account_id`, signed `amount`). For transactions with more than two sides, such as a payment split between a merchant and a fee account. `Idempotency-Key` required. |
+| `POST` | `/transactions/{id}/reverse` | Posts the mirror-image transaction. `Idempotency-Key` required. |
+| `GET`  | `/transactions/{id}` | |
+| `GET`  | `/admin/reconciliation` | Runs all invariant checks and returns the report. |
+| `GET`  | `/healthz` | |
+
+Errors look like `{"error":{"code":"insufficient_funds","message":"..."}}`.
+
+| Status | Codes | Retry? |
+|--------|-------|--------|
+| 400 | `invalid_request`, `idempotency_key_required` | No |
+| 404 | `account_not_found`, `transaction_not_found` | No |
+| 409 | `already_reversed` | No |
+| 409 | `idempotency_key_in_use` | Yes, same key |
+| 422 | `insufficient_funds`, `currency_mismatch`, `cannot_reverse_reversal` | No (use a new key to try again) |
+| 422 | `idempotency_key_reuse` (same key, different request) | No |
+| 503 | `lock_timeout`, `timeout`, `database_unavailable` | Yes, same key |
+
+## How correctness is checked
+
+```sh
+make test         # unit + integration tests against real PostgreSQL, with -race
+make chaos-smoke  # 5,000 transfers with faults, ~10 s
+make chaos        # 1,000,000 transfers with faults
+make bench        # 200,000 transfers, no faults: throughput and latency
+```
+
+**Tests** (`make test`) cover the ledger rules, the schema's own defences
+(raw SQL that tries to break each invariant), concurrency (opposing transfers,
+racing withdrawals, racing reversals), idempotency (replay, concurrent
+duplicates, key reuse, crash before commit) and a model-based property test
+that compares the ledger against an in-memory model after every random step.
+
+**The chaos harness** (`cmd/chaos`) starts the real server binary and sends
+concurrent transfers through a proxy while it:
+
+- kills the server with `SIGKILL` and restarts it,
+- drops requests before they reach the server,
+- drops responses after the server has committed,
+- has PostgreSQL terminate the server's connections,
+- sends the same request three times at once, and reuses keys with a different body.
+
+Each transfer is retried with its key until the server gives a definitive
+answer. Afterwards the harness reads the database directly and requires:
+balances equal to its own bookkeeping to the cent, no transfer committed twice,
+no acknowledged transfer missing, and a clean reconciliation.
+
+The harness is checked too: with the idempotency layer switched off in the
+server, the same run fails with duplicate transfers and balance drift.
+
+**Data and workload shape.** A benchmark on an empty database with a handful
+of accounts says little, so the harness loads a dataset before it starts the
+clock, and has two workload profiles:
+
+- `-profile uniform` (default): two-party transfers between accounts chosen
+  with equal probability. Good for isolating one variable.
+- `-profile marketplace`: a payments platform. Customers pay merchants and the
+  platform takes a fee (one transaction, three entries); a few merchants get
+  most of the traffic (Zipfian, the YCSB default constant 0.99); top-ups,
+  customer-to-customer transfers, refunds and read requests are mixed in. The
+  dataset has customers, merchants and a year of payment history, for example
+  `-customers 1000000 -merchants 1000 -history 10000000`.
+
+`-dataset NAME` keeps a loaded dataset so later runs reuse it. The mix,
+skew and amount distribution are modelling assumptions; they are listed at the
+top of `cmd/chaos/profiles.go`.
+
+### Results
+
+Numbers go here once measured on a named machine; none are estimates.
+
+| Metric | Value |
+|--------|-------|
+| Transfers | _pending_ |
+| Faults injected (kills / dropped requests / dropped responses / DB disconnects) | _pending_ |
+| Balance drift | _pending_ |
+| Duplicate transfers | _pending_ |
+| Throughput, no faults (transfers/s, single node) | _pending_ |
+| p99 latency, no faults | _pending_ |
+
+Each run writes `results/chaos-<run>.json` with the full configuration,
+environment and counters.
+
+## Layout
+
+```
+cmd/server/        HTTP server
+cmd/chaos/         load and fault-injection harness
+cmd/recon/         one-shot reconciliation for cron or CI
+internal/ledger/   accounts, transactions, reversals: the accounting rules
+internal/idem/     idempotency keys
+internal/recon/    invariant checks recomputed from the tables
+internal/api/      HTTP handlers
+internal/store/    connection pool, migrations, transaction helper
+migrations/        SQL schema (embedded in the binary)
+docs/              DESIGN.md, TESTING.md
+```
+
+One runtime dependency: `pgx`, the PostgreSQL driver and connection pool,
+used through its native interface.
+
+## Design notes
+
+[docs/DESIGN.md](docs/DESIGN.md) explains the decisions and their trade-offs:
+why the idempotency record shares a transaction with the ledger write, why
+ordered row locks under READ COMMITTED instead of SERIALIZABLE, why the balance
+is stored at all, and what this design does not handle (hot accounts,
+sharding).
+
+[docs/TESTING.md](docs/TESTING.md) describes each test layer and what the
+fault injection does and does not cover.
+
+[docs/FINDINGS.md](docs/FINDINGS.md) is the lab notebook: what was measured,
+which guesses turned out wrong, and the bugs found along the way.
