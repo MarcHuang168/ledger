@@ -80,7 +80,7 @@ Errors look like `{"error":{"code":"insufficient_funds","message":"..."}}`.
 
 ```sh
 make test         # unit + integration tests against real PostgreSQL, with -race
-make chaos-smoke  # 5,000 transfers with faults, about 5 s on an Apple M5 Max
+make chaos-smoke  # 5,000 transfers with faults, 8 to 13 s on an Apple M5 Max
 make chaos        # 1,000,000 transfers with faults
 make bench        # 200,000 transfers, no faults: throughput and latency
 ```
@@ -95,12 +95,17 @@ racing withdrawals, racing reversals), idempotency (replay, concurrent
 duplicates, key reuse, crash before commit) and a model-based property test
 that compares the ledger against an in-memory model after every random step.
 
-**The chaos harness** (`cmd/chaos`) starts the real server binary and sends
-concurrent transfers through a proxy while it:
+**The chaos harness** (`cmd/chaos`) starts the real server binary, puts
+[Toxiproxy](https://github.com/Shopify/toxiproxy) between the clients and the
+server and between the server and PostgreSQL, and sends concurrent transfers
+while it:
 
 - kills the server with `SIGKILL` and restarts it,
-- drops requests before they reach the server,
-- drops responses after the server has committed,
+- loses requests before they reach the server,
+- loses responses after the server has committed,
+- slows the link between the server and PostgreSQL down until clients time
+  out and retry while their first attempt is still running,
+- cuts that link, closing every database connection at once,
 - has PostgreSQL terminate the server's connections,
 - sends the same request three times at once, and reuses keys with a different body.
 
@@ -109,10 +114,9 @@ answer. Afterwards the harness reads the database directly and requires:
 balances equal to its own bookkeeping to the cent, no transfer committed twice,
 no acknowledged transfer missing, and a clean reconciliation.
 
-A run only counts if it tested what it was set up to test. If server kills or
-database disconnects are switched on and not one happened, the harness reports
-the run as `INVALID` and exits with an error, even though the ledger checked
-out.
+A run only counts if it tested what it was set up to test. If a fault is
+switched on and did not happen once, the harness reports the run as `INVALID`
+and exits with an error, even though the ledger checked out.
 
 The harness is checked too: with the idempotency layer switched off in the
 server, the same run fails with duplicate transfers and balance drift.
@@ -168,8 +172,9 @@ Makefile           the targets used in this README (`make help` lists them)
 .github/workflows/ CI: gofmt, go vet, tests with -race, a short chaos run
 ```
 
-One runtime dependency: `pgx`, the PostgreSQL driver and connection pool,
-used through its native interface.
+The server has one dependency: `pgx`, the PostgreSQL driver and connection
+pool, used through its native interface. The chaos harness also uses
+Toxiproxy, compiled into the harness binary; nothing has to be installed.
 
 ## Design notes
 

@@ -60,12 +60,14 @@ recon: ## Run the reconciliation checks once against DATABASE_URL
 chaos: build chaos-db ## Long fault-injection run (TRANSFERS=1000000)
 	bin/chaos -database-url '$(PG_URL)/$(CHAOS_DB)?sslmode=disable' -transfers $(TRANSFERS) $(CHAOS_FLAGS)
 
-# The kill intervals are shortened because 5,000 transfers finish in a few
-# seconds: with the harness defaults (5 s and 7 s) the run ended before the
-# first SIGKILL or database disconnect and tested neither.
+# The fault intervals are shortened because 5,000 transfers finish in a few
+# seconds: with the harness defaults (5 s and more) the run ended before the
+# first SIGKILL or database disconnect and tested neither. The harness now
+# reports such a run as INVALID.
 chaos-smoke: build chaos-db ## Short fault-injection run: 5,000 transfers
 	bin/chaos -database-url '$(PG_URL)/$(CHAOS_DB)?sslmode=disable' -transfers 5000 \
-		-kill-every 1s -db-kill-every 1s $(CHAOS_FLAGS)
+		-kill-every 1s -db-kill-every 1s \
+		-db-cut-every 1s -db-cut-for 200ms -db-slow-every 1s -db-slow-for 500ms $(CHAOS_FLAGS)
 
 bench: build chaos-db ## No faults: throughput and latency of 200,000 transfers
 	bin/chaos -database-url '$(PG_URL)/$(CHAOS_DB)?sslmode=disable' -transfers 200000 -no-faults $(CHAOS_FLAGS)

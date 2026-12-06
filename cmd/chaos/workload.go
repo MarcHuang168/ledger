@@ -45,7 +45,7 @@ type answer struct {
 type workload struct {
 	cfg     config
 	runID   string
-	baseURL string // the fault proxy
+	baseURL string // the server, or with faults the clean proxy in front of it
 	client  *http.Client
 	data    dataset
 
@@ -63,6 +63,7 @@ type workload struct {
 	byKind          [kindCount]atomic.Int64
 	attempts        atomic.Int64
 	networkErrors   atomic.Int64 // broken connections and client timeouts
+	clientTimeouts  atomic.Int64 // the client gave up waiting; the server may still be working on the request
 	retryableStatus atomic.Int64 // 409 / 5xx answers that led to a retry
 	duplicateGroups atomic.Int64
 	reuseProbes     atomic.Int64
@@ -266,6 +267,9 @@ func (w *workload) send(path, key string, body []byte) (answer, error) {
 
 		if err != nil {
 			w.networkErrors.Add(1)
+			if errors.Is(err, context.DeadlineExceeded) {
+				w.clientTimeouts.Add(1)
+			}
 		} else {
 			var parsed struct {
 				Error struct {

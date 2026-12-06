@@ -15,10 +15,10 @@ make bench        # no faults: throughput and latency
 ```
 
 `chaos-smoke`, `chaos` and `bench` run on a scratch database (`ledger_chaos`)
-that the Makefile drops and recreates first. `chaos-smoke` kills the server
-and its database connections about once a second instead of every 5 s and
-7 s, because the whole run lasts only a few seconds. CI runs `make lint`,
-`make test` and `make chaos-smoke` on every push.
+that the Makefile drops and recreates first. `chaos-smoke` injects each kind
+of fault about once a second instead of every 5 to 13 s, because the whole
+run lasts only about ten seconds. CI runs `make lint`, `make test` and
+`make chaos-smoke` on every push.
 
 Tests need a real PostgreSQL and take its address from
 `LEDGER_TEST_DATABASE_URL` (the Makefile sets it). There are no mocks: row
@@ -74,15 +74,30 @@ and checks that each kind of corruption is reported by the right check.
 
 ### 7. Chaos harness — `cmd/chaos`
 
-Runs the real server binary as a child process and drives it through an
-in-process fault proxy.
+Runs the real server binary as a child process with
+[Toxiproxy](https://github.com/Shopify/toxiproxy) on both sides of it:
+
+```
+load generator ──► api ───────────────┐
+               ──► api-lose-request ──┼──► ledger server ──► db ──► PostgreSQL
+               ──► api-lose-response ─┘
+```
+
+Toxiproxy is compiled into the harness and driven through its HTTP API. It
+works on TCP connections, not HTTP requests, so a single request is lost by
+sending it through a proxy that loses everything: a `limit_data` toxic of
+zero bytes closes the connection at the first byte that tries to pass. The
+load generator picks the proxy for each attempt; its retry logic only sees a
+broken connection.
 
 | Fault | How | What it exercises |
 |-------|-----|-------------------|
 | Process crash | `SIGKILL` at random intervals, then restart | Atomicity: a transfer in flight is all or nothing |
-| Lost request | Proxy closes the connection before forwarding | Client retry of something that never ran |
-| Lost response | Proxy forwards, waits for the server, then closes the connection | Client retry of something that already committed |
-| DB disconnect | `pg_terminate_backend` on about half the server's connections | Mid-transaction connection loss |
+| Lost request | `limit_data` of 0 bytes on the way to the server | Client retry of something that never ran |
+| Lost response | `limit_data` of 0 bytes on the way back: the server handles the request and commits, the answer is discarded | Client retry of something that already committed |
+| Slow database link | `latency` toxic (150 ms +/- 75 ms on every answer from PostgreSQL) for 3 s at a time | Row locks held for longer, queues behind them, and clients that time out and retry while the first attempt is still running |
+| Database link cut | The `db` proxy is disabled for 300 ms: every connection closes at once without a word from PostgreSQL, new ones are refused | Connection loss at any point, including a `COMMIT` on the wire whose outcome the server cannot know |
+| DB disconnect | `pg_terminate_backend` on about half the server's connections | Mid-transaction connection loss with an error message from PostgreSQL |
 | Duplicate requests | 3 concurrent copies with one key | Concurrent claim of a key |
 | Key reuse | Same key, different amount | Must be refused, not replayed |
 | Overdraft | Transfers larger than all the money in the system | Must be refused |
@@ -109,11 +124,22 @@ A run has three possible verdicts:
 |---------|-------------|---------|
 | `PASS` | 0 | Every check above holds, and every fault that was switched on happened at least once |
 | `FAIL` | 1 | A check does not hold: the ledger is wrong |
-| `INVALID` | 3 | The checks hold, but server kills or database disconnects were switched on and never happened, so the run did not test them |
+| `INVALID` | 3 | The checks hold, but a fault that was switched on never happened, or a request sent through a lossy proxy was answered, so the run did not test what it was set up to test |
 
 `INVALID` exists because a short run can end before the first kill and would
 otherwise report success (FINDINGS.md, section 8). Make the run longer or the
-faults more frequent (`-kill-every`, `-db-kill-every`).
+faults more frequent (`-kill-every`, `-db-kill-every`, `-db-cut-every`,
+`-db-slow-every`).
+
+With `-no-faults` there is no proxy at all: the load generator talks to the
+server and the server to PostgreSQL directly, so the benchmark measures the
+service and not Toxiproxy.
+
+The fault injectors have tests of their own (`cmd/chaos/faults_test.go`): a
+lost request must never reach a counting backend, a lost response must come
+from a request the backend handled to the end, a slow period must slow an
+open connection down and a cut must break it, and both must be gone when the
+fault loop ends.
 
 ### Dataset and workload profiles
 
@@ -150,8 +176,10 @@ twice is still a perfectly balanced ledger.
 
 - PostgreSQL itself losing committed data (power loss with `fsync` off, disk
   corruption). The service relies on PostgreSQL's durability.
-- Network partitions between the server and the database beyond terminated
-  connections.
+- A network that goes silent instead of closing connections (packets dropped,
+  nothing reset). The harness cuts the database link by closing connections,
+  which the server notices at once. Toxiproxy's `timeout` toxic can do the
+  silent kind; it is not used yet.
 - More than one server process. Nothing in the design prevents running
   several, since all coordination happens in the database, but the harness
   runs one.

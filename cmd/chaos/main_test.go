@@ -9,32 +9,77 @@ import (
 
 // A fault that is switched on must have happened at least once, or the run
 // has not tested it and may not count as passed.
-func TestUnfiredFaults(t *testing.T) {
-	on := config{KillEvery: 5 * time.Second, DBKillEvery: 7 * time.Second}
+func TestInvalidReasons(t *testing.T) {
+	allOn := config{
+		KillEvery: 5 * time.Second, DBKillEvery: 7 * time.Second,
+		DBCutEvery: 11 * time.Second, DBSlowEvery: 13 * time.Second,
+		DropRequest: 0.01, DropResponse: 0.02,
+	}
+	allFired := faultCounts{serverKills: 2, dbTerminated: 13, dbCuts: 1, dbSlowPeriods: 1, requestsDropped: 40, responsesDropped: 90}
+	with := func(change func(*faultCounts)) faultCounts {
+		n := allFired
+		change(&n)
+		return n
+	}
+
 	for _, tc := range []struct {
-		name               string
-		cfg                config
-		kills, terminated  int64
-		wantUnfired        int
-		wantMentionedFlags []string
+		name   string
+		cfg    config
+		counts faultCounts
+		want   []string // one distinctive piece of each expected reason
 	}{
-		{"both fired", on, 2, 13, 0, nil},
-		{"neither fired", on, 0, 0, 2, []string{"-kill-every 5s", "-db-kill-every 7s"}},
-		{"only kills fired", on, 1, 0, 1, []string{"-db-kill-every 7s"}},
-		{"only disconnects fired", on, 0, 9, 1, []string{"-kill-every 5s"}},
-		{"both switched off", config{}, 0, 0, 0, nil},
-		{"kills off, disconnects fired", config{DBKillEvery: time.Second}, 0, 4, 0, nil},
+		{"every fault fired", allOn, allFired, nil},
+		{"nothing fired", allOn, faultCounts{},
+			[]string{"-kill-every 5s", "-db-kill-every 7s", "-db-cut-every 11s", "-db-slow-every 13s", "-drop-request 0.01", "-drop-response 0.02"}},
+		{"no server kill", allOn, with(func(n *faultCounts) { n.serverKills = 0 }), []string{"-kill-every 5s"}},
+		{"no connection terminated", allOn, with(func(n *faultCounts) { n.dbTerminated = 0 }), []string{"-db-kill-every 7s"}},
+		{"no link cut", allOn, with(func(n *faultCounts) { n.dbCuts = 0 }), []string{"-db-cut-every 11s"}},
+		{"no slow period", allOn, with(func(n *faultCounts) { n.dbSlowPeriods = 0 }), []string{"-db-slow-every 13s"}},
+		{"no lost request", allOn, with(func(n *faultCounts) { n.requestsDropped = 0 }), []string{"-drop-request 0.01"}},
+		{"no lost response", allOn, with(func(n *faultCounts) { n.responsesDropped = 0 }), []string{"-drop-response 0.02"}},
+		{"a lost request was answered", allOn, with(func(n *faultCounts) { n.lossyAnswered = 3 }), []string{"3 requests"}},
+		{"everything switched off", config{}, faultCounts{}, nil},
+		{"only kills on, and they fired", config{KillEvery: time.Second}, faultCounts{serverKills: 4}, nil},
 	} {
-		got := unfiredFaults(tc.cfg, tc.kills, tc.terminated)
-		if len(got) != tc.wantUnfired {
-			t.Errorf("%s: %d unfired faults %q, want %d", tc.name, len(got), got, tc.wantUnfired)
+		got := invalidReasons(tc.cfg, tc.counts)
+		if len(got) != len(tc.want) {
+			t.Errorf("%s: got %d reasons %q, want %d", tc.name, len(got), got, len(tc.want))
 			continue
 		}
-		for _, flag := range tc.wantMentionedFlags {
-			if !strings.Contains(strings.Join(got, "\n"), flag) {
-				t.Errorf("%s: %q does not name %s", tc.name, got, flag)
+		for i, piece := range tc.want {
+			if !strings.Contains(got[i], piece) {
+				t.Errorf("%s: reason %q does not mention %q", tc.name, got[i], piece)
 			}
 		}
+	}
+}
+
+// The server must reach the same database through the proxy as the harness
+// reaches directly: only the host and port may change.
+func TestServerURLThroughProxy(t *testing.T) {
+	in := "postgres://postgres:secret@db.internal/ledger?sslmode=disable&options=-c%20synchronous_commit%3Doff"
+
+	addr, err := hostPort(in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr != "db.internal:5432" {
+		t.Errorf("hostPort = %q, want db.internal:5432 (the default port)", addr)
+	}
+	if addr, _ := hostPort("postgres://localhost:6543/ledger"); addr != "localhost:6543" {
+		t.Errorf("hostPort = %q, want localhost:6543", addr)
+	}
+	if _, err := hostPort("postgres:///ledger?host=/var/run/postgresql"); err == nil {
+		t.Error("hostPort accepted a URL without a host; a Unix socket cannot be proxied")
+	}
+
+	out, err := withHost(in, "127.0.0.1:50123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "postgres://postgres:secret@127.0.0.1:50123/ledger?sslmode=disable&options=-c%20synchronous_commit%3Doff"
+	if out != want {
+		t.Errorf("withHost changed more than the host:\n got %s\nwant %s", out, want)
 	}
 }
 

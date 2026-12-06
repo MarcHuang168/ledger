@@ -174,9 +174,112 @@ per row; each cell lists the three values in ascending order.
 - Not yet verified: how long the smoke run takes on a GitHub Actions runner,
   which has fewer cores.
 
+## 9. Fault injection moved to Toxiproxy
+
+The harness's own HTTP proxy is gone. Toxiproxy v2.13.0, compiled into the
+harness, now sits between the load generator and the server and between the
+server and PostgreSQL (TESTING.md, section 7). Lost requests and lost
+responses are kept; two faults are new: the database link is slowed down
+(150 ms +/- 75 ms per answer, 3 s at a time) and cut (all connections closed,
+new ones refused, 300 ms at a time).
+
+**Runs with every fault on, default intervals.** `uniform` profile, 100,000
+transfers, fresh scratch database per run. All three passed: balance drift 0,
+duplicates 0, lost 0.
+
+| Run | Time | Server kills | Connections terminated by PostgreSQL | Link cuts | Slow periods | Requests lost | Responses lost | Client retries | of which after a client timeout |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | 86.6 s | 14 | 169 | 9 | 5 | 1242 | 2482 | 12699 | 59 |
+| 2 | 88.9 s | 17 | 159 | 7 | 6 | 1242 | 2468 | 11530 | 360 |
+| 3 | 86.4 s | 14 | 188 | 7 | 5 | 1212 | 2466 | 11088 | 68 |
+
+One `marketplace` run (10,000 customers, 100 merchants, 100,000 past
+payments, 20,000 writes, single run) also passed, with 6 kills, 4 cuts and 3
+slow periods.
+
+**What each new fault does on its own** (20,000 transfers, every other fault
+off, single runs):
+
+| Only this fault | Times | Client retries | of which after a client timeout | p99 |
+|---|---|---|---|---|
+| Slow database link, every 4 s | 3 | 194 | 194 | 927.2 ms |
+| Database link cut, every 3 s | 3 | 1260 | 0 | 310.2 ms |
+
+They exercise different paths. A slow link makes clients give up after their
+2 s timeout and retry while the first attempt is still running in the server.
+A cut makes the server answer 503 at once.
+
+**The harness still catches a broken server.** With the `Idempotency-Key`
+ignored in the HTTP handler, a 20,000-transfer run ended `FAIL`: 2,628
+duplicate transactions, balance drift of 1,916,834 cents on 100 of 100
+accounts, 1,175 duplicate requests answered differently. Reconciliation
+reported the ledger as clean, as expected.
+
+**Bug found: the server answered 500 when the network to PostgreSQL failed.**
+The first run through Toxiproxy left 422 `request failed` errors in the server
+log: 390 refused connections, 27 `unexpected EOF`, 5 `conn closed`. The check
+added in section 4 only looked at errors that carry a SQLSTATE, which is what
+PostgreSQL sends when it terminates a session. When the link itself breaks
+there is no message from PostgreSQL and so no SQLSTATE. The old harness could
+not produce that failure, which is why it went unnoticed. No money was
+affected, because clients retry a 500 as well, but the API promises
+`503 database_unavailable` for this. Fix: `store.ConnectionLost` recognises a
+refused connection, a connection that ends mid-exchange and one the driver
+has closed; the server log of every later run is empty.
+
+**Bug found: the harness gave up when the server died during startup.** In
+run 1 above PostgreSQL terminated the server's connection while it was
+applying the schema, and the server exited. The harness used to wait 30 s for
+it to become healthy and then abort the run. It now starts the server again,
+as a process supervisor would.
+
+**Wrong guess, and a lesson about method.** With `-no-faults` there is now no
+proxy at all. Guess: both benchmark configurations get faster. Config A is the
+default (100 accounts, 20% of transfers between two hot accounts, 32
+connections); config B is 2,000 accounts, no hot pair, 64 connections.
+200,000 transfers, median of 3, transfers/s:
+
+| | Before (own proxy in the path) | After (direct) | |
+|---|---|---|---|
+| Config A | 1715 | 1786 | +4.1% |
+| Config B | 5595 | 5358 | -4.2% |
+
+B looked slower. The two columns were measured about 40 minutes apart, so the
+four combinations of old and new harness and old and new server binary were
+run again on config B, taking turns, three rounds:
+
+| Harness | Server binary | Transfers/s (3 runs) | Median |
+|---|---|---|---|
+| old (own proxy) | old | 5105 / 5195 / 5127 | 5127 |
+| new (direct) | old | 5287 / 5268 / 5268 | 5268 |
+| old (own proxy) | new | 5380 / 4958 / 5166 | 5166 |
+| new (direct) | new | 5302 / 5198 / 5326 | 5302 |
+
+- The same old binaries that gave 5595 gave 5127 forty minutes later: 8%
+  less with nothing changed. The "-4.2%" was that drift, not the code.
+- Measured in turns, the direct path is 2.6% to 2.8% faster and the server
+  binary makes no visible difference (under 1%).
+- The +4.1% for config A was not measured in turns, so only its direction can
+  be trusted.
+- Lesson: three runs in a row agree within about 2%, but that says nothing
+  about a comparison made at another time. Variants must be run in turns in
+  one session. What drifted is not known (not measured: temperature, the
+  state of the PostgreSQL container after many dropped databases).
+
+**Other consequences.**
+
+- `make chaos-smoke` now injects all six faults in every run and takes 8 to
+  13 s (three runs: 5 to 9 kills, 5 to 10 cuts, 4 to 8 slow periods).
+- The `INVALID` verdict of section 8 now covers every fault, and also the
+  case that a request sent through a lossy proxy is answered anyway.
+- Toxiproxy v2.13.0 needs Go 1.27, so `go.mod` now says `go 1.27.0`.
+- Not covered: a link that goes silent without closing connections.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular
   merchants, and how to shorten the time a hot row stays locked.
 - Final figures with faults injected, on a freshly loaded dataset per run.
 - What limits the database beyond 64 connections.
+- Why identical binaries measured 8% apart forty minutes later (section 9).
+  The final figures must be taken with the variants run in turns.

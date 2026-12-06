@@ -1,11 +1,12 @@
 // Command chaos is the load and fault-injection harness for the ledger.
 //
 // It loads a dataset (accounts, opening balances, payment history), starts
-// the real server binary, drives concurrent operations at it through a
-// fault-injecting proxy, and while the load runs it
+// the real server binary with Toxiproxy on both sides of it, drives
+// concurrent operations at it, and while the load runs it
 //
 //   - kills the server process with SIGKILL and restarts it,
-//   - drops requests and responses on the network,
+//   - loses requests and responses between the client and the server,
+//   - slows down and cuts the link between the server and PostgreSQL,
 //   - makes PostgreSQL terminate the server's connections,
 //   - sends duplicate requests and reuses idempotency keys.
 //
@@ -17,10 +18,13 @@
 //
 // Run with -no-faults for a clean throughput and latency measurement, and
 // with -profile marketplace for a workload shaped like a payments platform.
+// With -no-faults there is no proxy anywhere: the load generator talks to the
+// server and the server to PostgreSQL directly, so the numbers are the
+// service's and not the proxy's.
 //
 // Exit status: 0 the run passed, 1 the ledger is wrong, 2 the harness could
 // not run, 3 the run is invalid because a fault that was switched on never
-// happened (see unfiredFaults).
+// happened (see invalidReasons).
 package main
 
 import (
@@ -36,6 +40,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -55,7 +60,6 @@ type config struct {
 	DatabaseURL    string        `json:"-"`
 	ServerBin      string        `json:"-"`
 	ServerAddr     string        `json:"-"`
-	ProxyAddr      string        `json:"-"`
 	Out            string        `json:"-"`
 	Profile        string        `json:"profile"`
 	Dataset        string        `json:"dataset"`
@@ -77,6 +81,11 @@ type config struct {
 	DropResponse   float64       `json:"drop_response_probability"`
 	KillEvery      time.Duration `json:"-"`
 	DBKillEvery    time.Duration `json:"-"`
+	DBCutEvery     time.Duration `json:"-"`
+	DBCutFor       time.Duration `json:"-"`
+	DBSlowEvery    time.Duration `json:"-"`
+	DBSlowFor      time.Duration `json:"-"`
+	DBLatency      time.Duration `json:"-"`
 	Timeout        time.Duration `json:"-"`
 	Seed           uint64        `json:"seed"`
 	NoFaults       bool          `json:"no_faults"`
@@ -85,6 +94,11 @@ type config struct {
 	// Durations again, as strings, so the JSON report is readable.
 	KillEveryText   string `json:"kill_server_every"`
 	DBKillEveryText string `json:"terminate_db_connections_every"`
+	DBCutEveryText  string `json:"cut_db_link_every"`
+	DBCutForText    string `json:"cut_db_link_for"`
+	DBSlowEveryText string `json:"slow_db_link_every"`
+	DBSlowForText   string `json:"slow_db_link_for"`
+	DBLatencyText   string `json:"slow_db_link_latency"`
 	TimeoutText     string `json:"client_timeout"`
 }
 
@@ -93,7 +107,6 @@ func parseFlags() config {
 	flag.StringVar(&c.DatabaseURL, "database-url", os.Getenv("DATABASE_URL"), "PostgreSQL URL (default $DATABASE_URL)")
 	flag.StringVar(&c.ServerBin, "server-bin", "bin/server", "path to the ledger server binary")
 	flag.StringVar(&c.ServerAddr, "server-addr", "127.0.0.1:18080", "address the server under test listens on")
-	flag.StringVar(&c.ProxyAddr, "proxy-addr", "127.0.0.1:18081", "address of the fault-injecting proxy")
 	flag.StringVar(&c.Out, "out", "results", "directory for the JSON report and the server log")
 
 	flag.StringVar(&c.Profile, "profile", profileUniform, "workload shape: uniform (random two-party transfers) or marketplace (payments platform)")
@@ -115,10 +128,15 @@ func parseFlags() config {
 	flag.Float64Var(&c.Overdraft, "overdraft", 0.02, "probability an operation asks for more than exists (must be refused)")
 	flag.Float64Var(&c.Duplicate, "duplicate", 0.05, "probability an operation is sent as 3 concurrent copies")
 	flag.Float64Var(&c.Reuse, "reuse", 0.01, "probability a key is reused with a different body (must be refused)")
-	flag.Float64Var(&c.DropRequest, "drop-request", 0.01, "probability the proxy drops a request before the server sees it")
-	flag.Float64Var(&c.DropResponse, "drop-response", 0.02, "probability the proxy drops a response after the server committed")
+	flag.Float64Var(&c.DropRequest, "drop-request", 0.01, "probability a request is lost before the server sees it")
+	flag.Float64Var(&c.DropResponse, "drop-response", 0.02, "probability a response is lost after the server committed")
 	flag.DurationVar(&c.KillEvery, "kill-every", 5*time.Second, "average time between SIGKILLs of the server (0 disables)")
-	flag.DurationVar(&c.DBKillEvery, "db-kill-every", 7*time.Second, "average time between terminations of the server's DB connections (0 disables)")
+	flag.DurationVar(&c.DBKillEvery, "db-kill-every", 7*time.Second, "average time between terminations of the server's DB connections by PostgreSQL (0 disables)")
+	flag.DurationVar(&c.DBCutEvery, "db-cut-every", 11*time.Second, "average time between cuts of the link from the server to PostgreSQL (0 disables)")
+	flag.DurationVar(&c.DBCutFor, "db-cut-for", 300*time.Millisecond, "how long the link to PostgreSQL stays cut")
+	flag.DurationVar(&c.DBSlowEvery, "db-slow-every", 13*time.Second, "average time between slow periods on the link from the server to PostgreSQL (0 disables)")
+	flag.DurationVar(&c.DBSlowFor, "db-slow-for", 3*time.Second, "how long a slow period lasts")
+	flag.DurationVar(&c.DBLatency, "db-latency", 150*time.Millisecond, "delay added to every answer from PostgreSQL during a slow period")
 	flag.DurationVar(&c.Timeout, "timeout", 2*time.Second, "client timeout per attempt")
 	flag.Uint64Var(&c.Seed, "seed", 1, "seed for the workload's random choices")
 	flag.BoolVar(&c.NoFaults, "no-faults", false, "disable every fault: plain throughput and latency benchmark")
@@ -127,7 +145,13 @@ func parseFlags() config {
 
 	if c.NoFaults {
 		c.Overdraft, c.Duplicate, c.Reuse, c.DropRequest, c.DropResponse = 0, 0, 0, 0, 0
-		c.KillEvery, c.DBKillEvery = 0, 0
+		c.KillEvery, c.DBKillEvery, c.DBCutEvery, c.DBSlowEvery = 0, 0, 0, 0
+	}
+	if c.DBCutEvery == 0 {
+		c.DBCutFor = 0
+	}
+	if c.DBSlowEvery == 0 {
+		c.DBSlowFor, c.DBLatency = 0, 0
 	}
 	if c.Profile == profileUniform {
 		c.Customers, c.Merchants, c.FeeAccounts, c.History, c.ReadsPerWrite = 0, 0, 0, 0, 0
@@ -135,6 +159,8 @@ func parseFlags() config {
 		c.Accounts, c.MaxAmount, c.HotFraction = 0, 0, 0
 	}
 	c.KillEveryText, c.DBKillEveryText, c.TimeoutText = c.KillEvery.String(), c.DBKillEvery.String(), c.Timeout.String()
+	c.DBCutEveryText, c.DBCutForText = c.DBCutEvery.String(), c.DBCutFor.String()
+	c.DBSlowEveryText, c.DBSlowForText, c.DBLatencyText = c.DBSlowEvery.String(), c.DBSlowFor.String(), c.DBLatency.String()
 	return c
 }
 
@@ -154,6 +180,12 @@ func (c config) validate() error {
 		return fmt.Errorf("unknown profile %q: use uniform or marketplace", c.Profile)
 	case c.Dataset != "" && !datasetNameRE.MatchString(c.Dataset):
 		return fmt.Errorf("dataset name must be 1-16 lowercase letters or digits")
+	case c.DropRequest < 0 || c.DropResponse < 0 || c.DropRequest+c.DropResponse > 1:
+		return fmt.Errorf("drop-request and drop-response are probabilities and may not add up to more than 1")
+	case c.DBCutEvery > 0 && c.DBCutFor <= 0:
+		return fmt.Errorf("db-cut-for must be positive when db-cut-every is set")
+	case c.DBSlowEvery > 0 && (c.DBSlowFor <= 0 || c.DBLatency < time.Millisecond):
+		return fmt.Errorf("db-slow-for must be positive and db-latency at least 1ms when db-slow-every is set")
 	}
 	return nil
 }
@@ -176,29 +208,55 @@ func main() {
 	case verdictFail:
 		os.Exit(1)
 	case verdictInvalid:
-		for _, reason := range r.Faults.NeverInjected {
+		for _, reason := range r.InvalidBecause {
 			fmt.Fprintln(os.Stderr, "chaos: invalid run:", reason)
 		}
 		os.Exit(3)
 	}
 }
 
-// unfiredFaults lists the faults that were switched on but did not happen
-// once during the run. A run like that passes without having tested them: a
-// 5,000-transfer run used to finish before the first SIGKILL and still
-// reported success. Such a run must be made longer or its faults more
+// faultCounts is how often each fault happened during a run.
+type faultCounts struct {
+	serverKills      int64
+	dbTerminated     int64 // connections closed by PostgreSQL
+	dbCuts           int64
+	dbSlowPeriods    int64
+	requestsDropped  int64
+	responsesDropped int64
+	// lossyAnswered counts requests that were sent through a proxy that
+	// loses them and were answered all the same.
+	lossyAnswered int64
+}
+
+// invalidReasons lists why a run has not tested what it was set up to test:
+// a fault that was switched on did not happen once, or did not have its
+// effect. A 5,000-transfer run used to finish before the first SIGKILL and
+// still reported success. Such a run must be made longer or its faults more
 // frequent, so it is reported as invalid instead of passed.
-func unfiredFaults(cfg config, serverKills, dbConnectionsTerminated int64) []string {
-	var unfired []string
-	if cfg.KillEvery > 0 && serverKills == 0 {
-		unfired = append(unfired, fmt.Sprintf(
-			"server kills are on (-kill-every %s) but the server was never killed", cfg.KillEvery))
+func invalidReasons(cfg config, n faultCounts) []string {
+	reasons := []string{}
+	never := func(switchedOn bool, count int64, format string, args ...any) {
+		if switchedOn && count == 0 {
+			reasons = append(reasons, fmt.Sprintf(format, args...))
+		}
 	}
-	if cfg.DBKillEvery > 0 && dbConnectionsTerminated == 0 {
-		unfired = append(unfired, fmt.Sprintf(
-			"database disconnects are on (-db-kill-every %s) but no connection was ever terminated", cfg.DBKillEvery))
+	never(cfg.KillEvery > 0, n.serverKills,
+		"server kills are on (-kill-every %s) but the server was never killed", cfg.KillEvery)
+	never(cfg.DBKillEvery > 0, n.dbTerminated,
+		"database disconnects are on (-db-kill-every %s) but PostgreSQL never terminated a connection", cfg.DBKillEvery)
+	never(cfg.DBCutEvery > 0, n.dbCuts,
+		"database link cuts are on (-db-cut-every %s) but the link was never cut", cfg.DBCutEvery)
+	never(cfg.DBSlowEvery > 0, n.dbSlowPeriods,
+		"slow periods on the database link are on (-db-slow-every %s) but there never was one", cfg.DBSlowEvery)
+	never(cfg.DropRequest > 0, n.requestsDropped,
+		"lost requests are on (-drop-request %g) but no request was lost", cfg.DropRequest)
+	never(cfg.DropResponse > 0, n.responsesDropped,
+		"lost responses are on (-drop-response %g) but no response was lost", cfg.DropResponse)
+	if n.lossyAnswered > 0 {
+		reasons = append(reasons, fmt.Sprintf(
+			"%d requests sent through a proxy that loses them were answered: the fault injection is broken", n.lossyAnswered))
 	}
-	return unfired
+	return reasons
 }
 
 func run(cfg config) (report, error) {
@@ -225,11 +283,35 @@ func run(cfg config) (report, error) {
 	}
 	defer admin.Close()
 
-	// --- start the server under test (it also creates the schema) -------------
+	// --- put Toxiproxy on both sides of the server, unless nothing is to fail ---
 	serverURL, err := withApplicationName(cfg.DatabaseURL, applicationName)
 	if err != nil {
 		return report{}, err
 	}
+	var proxies *network
+	if !cfg.NoFaults {
+		databaseAddr, err := hostPort(cfg.DatabaseURL)
+		if err != nil {
+			return report{}, err
+		}
+		// Not closed: Toxiproxy's goroutines still log for a moment after
+		// the proxies are removed, and the process ends right after the run.
+		toxiproxyLog, err := os.Create(filepath.Join(cfg.Out, "chaos-"+runID+"-toxiproxy.log"))
+		if err != nil {
+			return report{}, err
+		}
+		if proxies, err = startNetwork(cfg.ServerAddr, databaseAddr, toxiproxyLog); err != nil {
+			return report{}, err
+		}
+		defer proxies.close()
+		// The server reaches PostgreSQL through the proxy; the harness's own
+		// connection (admin) does not, so it can always verify.
+		if serverURL, err = withHost(serverURL, proxies.dbLink.Listen); err != nil {
+			return report{}, err
+		}
+	}
+
+	// --- start the server under test (it also creates the schema) -------------
 	logFile, err := os.Create(filepath.Join(cfg.Out, "chaos-"+runID+"-server.log"))
 	if err != nil {
 		return report{}, err
@@ -265,15 +347,31 @@ func run(cfg config) (report, error) {
 	}
 	seedSeconds := time.Since(seedStart).Seconds()
 
+	var transport http.RoundTripper = &http.Transport{
+		MaxIdleConns:        cfg.Workers * 8,
+		MaxIdleConnsPerHost: cfg.Workers * 8,
+	}
+	baseURL := "http://" + cfg.ServerAddr
+	var router *faultRouter
+	if proxies != nil {
+		router = &faultRouter{
+			apiAddr:          proxies.api.Listen,
+			loseRequestAddr:  proxies.apiLoseRequest.Listen,
+			loseResponseAddr: proxies.apiLoseResponse.Listen,
+			loseRequest:      cfg.DropRequest,
+			loseResponse:     cfg.DropResponse,
+			pooled:           transport,
+			once:             &http.Transport{DisableKeepAlives: true},
+		}
+		transport = router
+		baseURL = "http://" + proxies.api.Listen
+	}
 	w := &workload{
-		cfg:     cfg,
-		runID:   runID,
-		baseURL: "http://" + cfg.ProxyAddr,
-		data:    data,
-		client: &http.Client{Transport: &http.Transport{
-			MaxIdleConns:        cfg.Workers * 8,
-			MaxIdleConnsPerHost: cfg.Workers * 8,
-		}},
+		cfg:      cfg,
+		runID:    runID,
+		baseURL:  baseURL,
+		data:     data,
+		client:   &http.Client{Transport: transport},
 		expected: make([]atomic.Int64, data.size()),
 	}
 	if cfg.Profile == profileMarketplace {
@@ -289,42 +387,36 @@ func run(cfg config) (report, error) {
 	fmt.Printf("database before the run: %d accounts, %d transactions, %d entries\n",
 		before.Accounts, before.Transactions, before.Entries)
 
-	// --- start the fault proxy and the fault injectors -------------------------
-	proxy := &faultProxy{
-		target:       cfg.ServerAddr,
-		dropRequest:  cfg.DropRequest,
-		dropResponse: cfg.DropResponse,
-		upstream: &http.Client{Transport: &http.Transport{
-			MaxIdleConns:        cfg.Workers * 8,
-			MaxIdleConnsPerHost: cfg.Workers * 8,
-		}},
-	}
-	listener, err := net.Listen("tcp", cfg.ProxyAddr)
-	if err != nil {
-		return report{}, err
-	}
-	proxyServer := &http.Server{Handler: proxy}
-	go proxyServer.Serve(listener)
-	defer proxyServer.Close()
-
+	// --- start the fault injectors ---------------------------------------------
 	stop := make(chan struct{})
-	killDone := make(chan error, 1)
-	dbKillDone := make(chan struct{})
 	var dbTerminated atomic.Int64
-
-	proxy.enabled.Store(true)
+	var faultLoops []<-chan error
+	startLoop := func(loop func() error) {
+		done := make(chan error, 1)
+		go func() { done <- loop() }()
+		faultLoops = append(faultLoops, done)
+	}
 	if cfg.KillEvery > 0 {
-		go func() { killDone <- server.killLoop(cfg.KillEvery, stop) }()
-	} else {
-		killDone <- nil
+		startLoop(func() error {
+			if err := server.killLoop(cfg.KillEvery, stop); err != nil {
+				return fmt.Errorf("restart server: %w", err)
+			}
+			return nil
+		})
 	}
 	if cfg.DBKillEvery > 0 {
-		go func() {
+		startLoop(func() error {
 			dbKillLoop(admin, applicationName, cfg.DBKillEvery, stop, &dbTerminated)
-			close(dbKillDone)
-		}()
-	} else {
-		close(dbKillDone)
+			return nil
+		})
+	}
+	if cfg.DBCutEvery > 0 {
+		startLoop(func() error { return proxies.cutDatabaseLoop(cfg.DBCutEvery, cfg.DBCutFor, stop) })
+	}
+	if cfg.DBSlowEvery > 0 {
+		startLoop(func() error {
+			return proxies.slowDatabaseLoop(cfg.DBSlowEvery, cfg.DBSlowFor, cfg.DBLatency, stop)
+		})
 	}
 
 	progressDone := make(chan struct{})
@@ -343,12 +435,12 @@ func run(cfg config) (report, error) {
 	elapsed := time.Since(workloadStart)
 
 	close(stop)
-	proxy.enabled.Store(false)
-	<-dbKillDone
 	<-progressDone
 	<-samplerDone
-	if err := <-killDone; err != nil {
-		return report{}, fmt.Errorf("restart server: %w", err)
+	for _, done := range faultLoops {
+		if err := <-done; err != nil {
+			return report{}, err
+		}
 	}
 
 	// --- verify, straight from the database -----------------------------------
@@ -358,7 +450,13 @@ func run(cfg config) (report, error) {
 		return report{}, fmt.Errorf("verify: %w", err)
 	}
 
-	r := buildReport(ctx, admin, cfg, runID, startedAt, elapsed, w, server, proxy, dbTerminated.Load(), verification)
+	faults := faultCounts{serverKills: server.kills.Load(), dbTerminated: dbTerminated.Load()}
+	if proxies != nil {
+		faults.dbCuts, faults.dbSlowPeriods = proxies.dbCuts.Load(), proxies.dbSlowPeriods.Load()
+		faults.requestsDropped, faults.responsesDropped = router.requestsDropped.Load(), router.responsesDropped.Load()
+		faults.lossyAnswered = router.answered.Load()
+	}
+	r := buildReport(ctx, admin, cfg, runID, startedAt, elapsed, w, faults, verification)
 	r.Dataset.Name, r.Dataset.Reused, r.Dataset.LoadSeconds = data.name, reused, round(seedSeconds, 1)
 	r.Dataset.Before = before
 	r.ConnectionStates = sampler.averages()
@@ -528,6 +626,7 @@ type report struct {
 		Arch              string `json:"arch"`
 		CPUs              int    `json:"cpus"`
 		Postgres          string `json:"postgres"`
+		Toxiproxy         string `json:"toxiproxy"` // empty when the run had no faults and so no proxy
 		Fsync             string `json:"postgres_fsync"`
 		SynchronousCommit string `json:"postgres_synchronous_commit"`
 	} `json:"environment"`
@@ -564,18 +663,17 @@ type report struct {
 	Faults           struct {
 		ServerKills             int64 `json:"server_kills"`
 		DBConnectionsTerminated int64 `json:"db_connections_terminated"`
+		DBLinkCuts              int64 `json:"db_link_cuts"`
+		DBLinkSlowPeriods       int64 `json:"db_link_slow_periods"`
 		RequestsDropped         int64 `json:"requests_dropped"`
 		ResponsesDropped        int64 `json:"responses_dropped"`
 		TotalInjected           int64 `json:"total_injected"`
 		DuplicateRequestGroups  int64 `json:"duplicate_request_groups"`
 		KeyReuseProbes          int64 `json:"key_reuse_probes"`
 		ClientNetworkErrors     int64 `json:"client_network_errors"`
+		ClientTimeouts          int64 `json:"client_timeouts"` // part of client_network_errors
 		RetryableResponses      int64 `json:"retryable_responses"`
 		Retries                 int64 `json:"retries"`
-		ProxyUpstreamErrors     int64 `json:"proxy_upstream_errors"`
-		// NeverInjected names the faults that were switched on but did not
-		// happen once. Not empty makes the run invalid.
-		NeverInjected []string `json:"switched_on_but_never_injected"`
 	} `json:"faults"`
 	Verification verification `json:"verification"`
 	Violations   struct {
@@ -585,12 +683,15 @@ type report struct {
 		UnresolvedOperations       int64    `json:"unresolved_operations"`
 		Details                    []string `json:"details"`
 	} `json:"violations"`
-	Verdict string `json:"verdict"` // PASS, FAIL or INVALID
-	Passed  bool   `json:"passed"`
+	// InvalidBecause is why the run did not test what it was set up to test
+	// (see invalidReasons). Not empty turns a PASS into INVALID.
+	InvalidBecause []string `json:"invalid_because"`
+	Verdict        string   `json:"verdict"` // PASS, FAIL or INVALID
+	Passed         bool     `json:"passed"`
 }
 
 func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string, startedAt time.Time, elapsed time.Duration,
-	w *workload, server *serverProcess, proxy *faultProxy, dbTerminated int64, v verification) report {
+	w *workload, faults faultCounts, v verification) report {
 
 	var r report
 	r.RunID, r.StartedAt, r.FinishedAt, r.Config, r.Verification = runID, startedAt, time.Now().UTC(), cfg, v
@@ -599,6 +700,9 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 		runtime.Version(), runtime.GOOS, runtime.GOARCH, runtime.NumCPU()
 	db.QueryRow(ctx, `SELECT current_setting('server_version'), current_setting('fsync'), current_setting('synchronous_commit')`).
 		Scan(&r.Environment.Postgres, &r.Environment.Fsync, &r.Environment.SynchronousCommit)
+	if !cfg.NoFaults {
+		r.Environment.Toxiproxy = toxiproxyVersion()
+	}
 
 	r.Workload.Operations = cfg.Transfers
 	r.Workload.Succeeded = w.succeeded.Load()
@@ -625,17 +729,20 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 	r.Reads.LatencyP50Millis = percentile(w.readLatencies, 0.50)
 	r.Reads.LatencyP99Millis = percentile(w.readLatencies, 0.99)
 
-	r.Faults.ServerKills = server.kills.Load()
-	r.Faults.DBConnectionsTerminated = dbTerminated
-	r.Faults.RequestsDropped = proxy.requestsDropped.Load()
-	r.Faults.ResponsesDropped = proxy.responsesDropped.Load()
-	r.Faults.ProxyUpstreamErrors = proxy.upstreamErrors.Load()
+	r.Faults.ServerKills = faults.serverKills
+	r.Faults.DBConnectionsTerminated = faults.dbTerminated
+	r.Faults.DBLinkCuts = faults.dbCuts
+	r.Faults.DBLinkSlowPeriods = faults.dbSlowPeriods
+	r.Faults.RequestsDropped = faults.requestsDropped
+	r.Faults.ResponsesDropped = faults.responsesDropped
 	r.Faults.ClientNetworkErrors = w.networkErrors.Load()
+	r.Faults.ClientTimeouts = w.clientTimeouts.Load()
 	r.Faults.RetryableResponses = w.retryableStatus.Load()
 	r.Faults.DuplicateRequestGroups = w.duplicateGroups.Load()
 	r.Faults.KeyReuseProbes = w.reuseProbes.Load()
 	r.Faults.Retries = r.Faults.ClientNetworkErrors + r.Faults.RetryableResponses
 	r.Faults.TotalInjected = r.Faults.ServerKills + r.Faults.DBConnectionsTerminated +
+		r.Faults.DBLinkCuts + r.Faults.DBLinkSlowPeriods +
 		r.Faults.RequestsDropped + r.Faults.ResponsesDropped
 
 	r.Violations.MismatchedDuplicateReplies = w.mismatchedReplies.Load()
@@ -647,10 +754,7 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 		r.Violations.Details = []string{}
 	}
 
-	r.Faults.NeverInjected = unfiredFaults(cfg, r.Faults.ServerKills, r.Faults.DBConnectionsTerminated)
-	if r.Faults.NeverInjected == nil {
-		r.Faults.NeverInjected = []string{}
-	}
+	r.InvalidBecause = invalidReasons(cfg, faults)
 
 	correct := v.Reconciliation.OK &&
 		v.AccountsChecked == w.data.size() &&
@@ -666,7 +770,7 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 	switch {
 	case !correct:
 		r.Verdict = verdictFail
-	case len(r.Faults.NeverInjected) > 0:
+	case len(r.InvalidBecause) > 0:
 		r.Verdict = verdictInvalid
 	default:
 		r.Verdict = verdictPass
@@ -689,10 +793,12 @@ workload
 faults injected             %d
   server SIGKILLs           %d
   DB connections terminated %d
+  DB link cuts              %d
+  DB link slow periods      %d
   requests dropped          %d
   responses dropped         %d
   duplicate request groups  %d   key reuse probes %d
-  client retries            %d
+  client retries            %d  (%d after the client's own timeout)
 verification
   reconciliation            ok=%t  (%d accounts, %d transactions, %d entries)
   balance drift             %d cents across %d of %d accounts
@@ -712,8 +818,9 @@ report: %s
 		r.Workload.LatencyP50Millis, r.Workload.LatencyP95Millis, r.Workload.LatencyP99Millis, r.Workload.LatencyMaxMillis,
 		r.Reads.Succeeded, r.Reads.PerSecond, r.Reads.LatencyP50Millis, r.Reads.LatencyP99Millis, r.Reads.Failed,
 		r.Faults.TotalInjected,
-		r.Faults.ServerKills, r.Faults.DBConnectionsTerminated, r.Faults.RequestsDropped, r.Faults.ResponsesDropped,
-		r.Faults.DuplicateRequestGroups, r.Faults.KeyReuseProbes, r.Faults.Retries,
+		r.Faults.ServerKills, r.Faults.DBConnectionsTerminated, r.Faults.DBLinkCuts, r.Faults.DBLinkSlowPeriods,
+		r.Faults.RequestsDropped, r.Faults.ResponsesDropped,
+		r.Faults.DuplicateRequestGroups, r.Faults.KeyReuseProbes, r.Faults.Retries, r.Faults.ClientTimeouts,
 		r.Verification.Reconciliation.OK, r.Verification.Reconciliation.Accounts,
 		r.Verification.Reconciliation.Transactions, r.Verification.Reconciliation.Entries,
 		r.Verification.BalanceDrift, r.Verification.AccountsWithDrift, r.Verification.AccountsChecked,
@@ -724,8 +831,8 @@ report: %s
 	for _, d := range r.Violations.Details {
 		fmt.Println("  violation:", d)
 	}
-	for _, reason := range r.Faults.NeverInjected {
-		fmt.Println("  not tested:", reason)
+	for _, reason := range r.InvalidBecause {
+		fmt.Println("  invalid:", reason)
 	}
 
 	fmt.Printf("server's database connections during the run (average of %d configured):\n", r.Config.ServerDBConns)
@@ -767,6 +874,47 @@ func withApplicationName(databaseURL, name string) (string, error) {
 	q.Set("application_name", name)
 	u.RawQuery = strings.ReplaceAll(q.Encode(), "+", "%20")
 	return u.String(), nil
+}
+
+// hostPort returns the address a PostgreSQL URL points at, which is what the
+// db proxy forwards to.
+func hostPort(databaseURL string) (string, error) {
+	u, err := url.Parse(databaseURL)
+	if err != nil {
+		return "", fmt.Errorf("parse database url: %w", err)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("the database url needs a host: the harness puts a proxy in front of it")
+	}
+	port := u.Port()
+	if port == "" {
+		port = "5432"
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
+}
+
+// withHost points a PostgreSQL URL at another host:port and keeps everything
+// else, the query string byte for byte (see withApplicationName).
+func withHost(databaseURL, addr string) (string, error) {
+	u, err := url.Parse(databaseURL)
+	if err != nil {
+		return "", fmt.Errorf("parse database url: %w", err)
+	}
+	u.Host = addr
+	return u.String(), nil
+}
+
+// toxiproxyVersion is the version of the Toxiproxy module compiled into the
+// harness, for the report.
+func toxiproxyVersion() string {
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, dep := range info.Deps {
+			if dep.Path == "github.com/Shopify/toxiproxy/v2" {
+				return dep.Version
+			}
+		}
+	}
+	return "unknown"
 }
 
 // percentile returns the p-th percentile (0..1) of sorted durations, in ms.
