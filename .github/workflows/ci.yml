@@ -1,0 +1,61 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ledger
+        ports:
+          - 5432:5432
+        # The container is named so that the Makefile reaches it with
+        # `docker exec ledger-db`, exactly as it does on a laptop.
+        options: >-
+          --name ledger-db
+          --health-cmd "pg_isready -h localhost -U postgres -d ledger"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          # The minor version the tests and benchmarks were run with locally.
+          go-version: "1.27.x"
+
+      - name: gofmt and go vet
+        run: make lint
+
+      - name: Build
+        run: make build
+
+      - name: Tests with the race detector
+        run: make test
+
+      - name: Fault injection, 5,000 transfers
+        run: make chaos-smoke
+
+      # The harness report and the log of the server under test. Without the
+      # server log a failed run cannot be diagnosed (docs/FINDINGS.md, section 4).
+      - name: Upload chaos report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: chaos-results
+          path: results/
+          if-no-files-found: ignore

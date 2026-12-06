@@ -80,10 +80,14 @@ Errors look like `{"error":{"code":"insufficient_funds","message":"..."}}`.
 
 ```sh
 make test         # unit + integration tests against real PostgreSQL, with -race
-make chaos-smoke  # 5,000 transfers with faults, ~10 s
+make chaos-smoke  # 5,000 transfers with faults, about 5 s on an Apple M5 Max
 make chaos        # 1,000,000 transfers with faults
 make bench        # 200,000 transfers, no faults: throughput and latency
 ```
+
+The three chaos targets drop and recreate a scratch database, `ledger_chaos`,
+so every run starts from the same empty state. They do not touch the `ledger`
+database.
 
 **Tests** (`make test`) cover the ledger rules, the schema's own defences
 (raw SQL that tries to break each invariant), concurrency (opposing transfers,
@@ -152,8 +156,11 @@ internal/idem/     idempotency keys
 internal/recon/    invariant checks recomputed from the tables
 internal/api/      HTTP handlers
 internal/store/    connection pool, migrations, transaction helper
+internal/testdb/   a fresh PostgreSQL database for each test
 migrations/        SQL schema (embedded in the binary)
-docs/              DESIGN.md, TESTING.md
+docs/              DESIGN.md, TESTING.md, FINDINGS.md
+Makefile           the targets used in this README (`make help` lists them)
+.github/workflows/ CI: gofmt, go vet, tests with -race, a short chaos run
 ```
 
 One runtime dependency: `pgx`, the PostgreSQL driver and connection pool,

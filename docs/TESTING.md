@@ -14,6 +14,12 @@ make chaos        # long fault-injection run (TRANSFERS=1000000)
 make bench        # no faults: throughput and latency
 ```
 
+`chaos-smoke`, `chaos` and `bench` run on a scratch database (`ledger_chaos`)
+that the Makefile drops and recreates first. `chaos-smoke` kills the server
+and its database connections about once a second instead of every 5 s and
+7 s, because the whole run lasts only a few seconds. CI runs `make lint`,
+`make test` and `make chaos-smoke` on every push.
+
 Tests need a real PostgreSQL and take its address from
 `LEDGER_TEST_DATABASE_URL` (the Makefile sets it). There are no mocks: row
 locks, constraints, triggers and isolation levels are the things being tested.

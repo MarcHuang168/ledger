@@ -145,6 +145,30 @@ database URL. The server under test never became healthy. Its log said
 - Fix: spaces are written as `%20`. A test now checks that every parameter
   survives the rewrite.
 
+## 8. The smoke run was too short to kill anything
+
+`make chaos-smoke` (5,000 transfers, `uniform` profile, empty scratch
+database) was first wired up with the harness's default fault intervals: a
+`SIGKILL` on average every 5 s, a database disconnect every 7 s. Three runs
+per row; each cell lists the three values in ascending order.
+
+| Fault intervals | Run time | Server kills | DB connections terminated | Dropped requests + responses | Result |
+|---|---|---|---|---|---|
+| defaults (5 s / 7 s) | 3.2 / 3.3 / 3.4 s | 0 / 0 / 0 | 0 / 0 / 0 | 155 / 159 / 189 | pass |
+| 1 s / 1 s | 3.7 / 3.9 / 4.1 s | 2 / 3 / 4 | 36 / 43 / 57 | 167 / 179 / 196 | pass |
+
+- With the defaults all three runs passed without a single crash or
+  disconnect. The first kill comes 2.5 to 7.5 s after the start and the first
+  disconnect after 3.5 to 10.5 s; the run was over by then. A green smoke run
+  said nothing about crash recovery.
+- The README had said the smoke run takes "~10 s". That was never measured on
+  this machine; it takes 4 to 5 s including the build check and creating the
+  database.
+- Fix: the `chaos-smoke` target passes `-kill-every 1s -db-kill-every 1s`.
+  The harness defaults are unchanged; they suit runs of a minute or more.
+- Not yet verified: how long the smoke run takes on a GitHub Actions runner,
+  which has fewer cores.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular
