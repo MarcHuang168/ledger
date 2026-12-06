@@ -442,13 +442,18 @@ func statusFor(code ledger.Code) int {
 	return http.StatusInternalServerError
 }
 
-// databaseUnavailable reports whether PostgreSQL turned the request away for
-// a reason that has nothing to do with the request itself: it is out of
-// connections or other resources (SQLSTATE class 53), the connection failed
-// (class 08), or the server is shutting down or terminated the session
-// (57P01-57P03). These are temporary, so the client is told to retry (503)
-// instead of being shown an internal error (500).
+// databaseUnavailable reports whether the request failed for a reason that
+// has nothing to do with the request itself. Either PostgreSQL turned it
+// away: it is out of connections or other resources (SQLSTATE class 53), the
+// connection failed (class 08), or the server is shutting down or terminated
+// the session (57P01-57P03). Or PostgreSQL could not be reached at all, or
+// the connection broke without a word from it. These are temporary, so the
+// client is told to retry (503) instead of being shown an internal error
+// (500).
 func databaseUnavailable(err error) bool {
+	if store.ConnectionLost(err) {
+		return true
+	}
 	state := store.SQLState(err)
 	if len(state) != 5 {
 		return false

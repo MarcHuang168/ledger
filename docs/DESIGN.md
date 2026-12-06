@@ -201,7 +201,7 @@ is what the chaos harness keeps.
 |------|---------|----------------------|---------------|
 | Business refusal | `insufficient_funds` | Yes | Not retry with the same key |
 | Contention | `idempotency_key_in_use`, `lock_timeout` | No | Retry with the same key |
-| Infrastructure | `internal_error`, `timeout` | No | Retry with the same key |
+| Infrastructure | `database_unavailable`, `timeout`, `internal_error` | No | Retry with the same key |
 
 Connection errors are not retried inside the server. If the connection drops
 while `COMMIT` is in flight the outcome is unknown, and only the client's

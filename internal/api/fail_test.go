@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -30,6 +31,8 @@ func TestFailMapsDatabaseOutagesTo503(t *testing.T) {
 		{"connection failure", &pgError{"08006"}, http.StatusServiceUnavailable},
 		{"session terminated by administrator", &pgError{"57P01"}, http.StatusServiceUnavailable},
 		{"lock timeout", &pgError{"55P03"}, http.StatusServiceUnavailable},
+		{"connection broke without an answer", fmt.Errorf("commit: %w", io.ErrUnexpectedEOF), http.StatusServiceUnavailable},
+		{"request ran out of time", fmt.Errorf("query: %w", context.DeadlineExceeded), http.StatusServiceUnavailable},
 		{"constraint violation is a bug", &pgError{"23505"}, http.StatusInternalServerError},
 		{"unknown error is a bug", errors.New("boom"), http.StatusInternalServerError},
 	}

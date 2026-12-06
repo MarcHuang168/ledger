@@ -3,9 +3,15 @@ package store_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/MarcHuang168/ledger/internal/store"
 	"github.com/MarcHuang168/ledger/internal/testdb"
@@ -18,6 +24,45 @@ type pgError struct{ state string }
 
 func (e *pgError) Error() string    { return "pg error " + e.state }
 func (e *pgError) SQLState() string { return e.state }
+
+// The errors pgx returns when the network between the server and PostgreSQL
+// fails carry no SQLSTATE. The refused connection is a real one, made against
+// a port nothing listens on.
+func TestConnectionLost(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedPort := listener.Addr().String()
+	listener.Close()
+	_, refused := pgx.Connect(ctx, "postgres://postgres:postgres@"+closedPort+"/ledger?sslmode=disable&connect_timeout=2")
+	if refused == nil {
+		t.Fatal("connected to a closed port")
+	}
+
+	expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+	defer cancel()
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"connection refused", refused, true},
+		{"connection ended mid-exchange", fmt.Errorf("commit: %w", io.ErrUnexpectedEOF), true},
+		{"connection already closed by the driver", fmt.Errorf("query: %w", pgconn.ErrConnClosed), true},
+		{"connection reset by peer", &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, true},
+		{"answer from PostgreSQL", &pgError{"23505"}, false},
+		{"request ran out of time", fmt.Errorf("query: %w", expired.Err()), false},
+		{"request cancelled", context.Canceled, false},
+		{"no error", nil, false},
+		{"something else", errors.New("boom"), false},
+	} {
+		if got := store.ConnectionLost(tc.err); got != tc.want {
+			t.Errorf("%s: ConnectionLost(%v) = %t, want %t", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
 
 func TestMigrateIsIdempotent(t *testing.T) {
 	db := testdb.New(t) // already migrated once

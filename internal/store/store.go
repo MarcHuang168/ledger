@@ -11,12 +11,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
+	"net"
 	"sort"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/MarcHuang168/ledger/migrations"
@@ -141,6 +144,27 @@ func SQLState(err error) string {
 		return pgErr.SQLState()
 	}
 	return ""
+}
+
+// ConnectionLost reports whether err means the database could not be reached
+// or the connection to it broke: the network's failure, not an answer from
+// PostgreSQL, so there is no SQLSTATE to look at. It covers a refused or
+// failed connection attempt, a connection that ended in the middle of an
+// exchange, and one the driver had already given up on.
+//
+// A context that ran out is not a lost connection, even though pgx closes the
+// connection when that happens.
+func ConnectionLost(err error) bool {
+	if err == nil || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var connectErr *pgconn.ConnectError
+	var netErr net.Error // connection reset, broken pipe
+	return errors.As(err, &connectErr) ||
+		errors.As(err, &netErr) ||
+		errors.Is(err, pgconn.ErrConnClosed) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.EOF)
 }
 
 // IsRetryable reports whether the database aborted the transaction in a way
