@@ -17,6 +17,10 @@
 //
 // Run with -no-faults for a clean throughput and latency measurement, and
 // with -profile marketplace for a workload shaped like a payments platform.
+//
+// Exit status: 0 the run passed, 1 the ledger is wrong, 2 the harness could
+// not run, 3 the run is invalid because a fault that was switched on never
+// happened (see unfiredFaults).
 package main
 
 import (
@@ -154,24 +158,55 @@ func (c config) validate() error {
 	return nil
 }
 
+// The three outcomes of a run that got as far as verification.
+const (
+	verdictPass    = "PASS"
+	verdictFail    = "FAIL"    // the ledger is wrong
+	verdictInvalid = "INVALID" // the ledger is right, but the run did not test what it was set up to test
+)
+
 func main() {
 	cfg := parseFlags()
-	passed, err := run(cfg)
+	r, err := run(cfg)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "chaos:", err)
 		os.Exit(2)
 	}
-	if !passed {
+	switch r.Verdict {
+	case verdictFail:
 		os.Exit(1)
+	case verdictInvalid:
+		for _, reason := range r.Faults.NeverInjected {
+			fmt.Fprintln(os.Stderr, "chaos: invalid run:", reason)
+		}
+		os.Exit(3)
 	}
 }
 
-func run(cfg config) (bool, error) {
+// unfiredFaults lists the faults that were switched on but did not happen
+// once during the run. A run like that passes without having tested them: a
+// 5,000-transfer run used to finish before the first SIGKILL and still
+// reported success. Such a run must be made longer or its faults more
+// frequent, so it is reported as invalid instead of passed.
+func unfiredFaults(cfg config, serverKills, dbConnectionsTerminated int64) []string {
+	var unfired []string
+	if cfg.KillEvery > 0 && serverKills == 0 {
+		unfired = append(unfired, fmt.Sprintf(
+			"server kills are on (-kill-every %s) but the server was never killed", cfg.KillEvery))
+	}
+	if cfg.DBKillEvery > 0 && dbConnectionsTerminated == 0 {
+		unfired = append(unfired, fmt.Sprintf(
+			"database disconnects are on (-db-kill-every %s) but no connection was ever terminated", cfg.DBKillEvery))
+	}
+	return unfired
+}
+
+func run(cfg config) (report, error) {
 	if err := cfg.validate(); err != nil {
-		return false, err
+		return report{}, err
 	}
 	if err := os.MkdirAll(cfg.Out, 0o755); err != nil {
-		return false, err
+		return report{}, err
 	}
 
 	var idBytes [4]byte
@@ -186,18 +221,18 @@ func run(cfg config) (bool, error) {
 	ctx := context.Background()
 	admin, err := store.Open(ctx, cfg.DatabaseURL, 4)
 	if err != nil {
-		return false, err
+		return report{}, err
 	}
 	defer admin.Close()
 
 	// --- start the server under test (it also creates the schema) -------------
 	serverURL, err := withApplicationName(cfg.DatabaseURL, applicationName)
 	if err != nil {
-		return false, err
+		return report{}, err
 	}
 	logFile, err := os.Create(filepath.Join(cfg.Out, "chaos-"+runID+"-server.log"))
 	if err != nil {
-		return false, err
+		return report{}, err
 	}
 	defer logFile.Close()
 
@@ -214,7 +249,7 @@ func run(cfg config) (bool, error) {
 		),
 	}
 	if err := server.start(); err != nil {
-		return false, err
+		return report{}, err
 	}
 	defer server.kill()
 
@@ -226,7 +261,7 @@ func run(cfg config) (bool, error) {
 	seedStart := time.Now()
 	reused, err := data.seed(ctx, admin, cfg.InitialBalance, cfg.History)
 	if err != nil {
-		return false, err
+		return report{}, err
 	}
 	seedSeconds := time.Since(seedStart).Seconds()
 
@@ -249,7 +284,7 @@ func run(cfg config) (bool, error) {
 	// The model starts from what is in the database now.
 	var before sizes
 	if before, err = snapshot(ctx, admin, w); err != nil {
-		return false, fmt.Errorf("read starting balances: %w", err)
+		return report{}, fmt.Errorf("read starting balances: %w", err)
 	}
 	fmt.Printf("database before the run: %d accounts, %d transactions, %d entries\n",
 		before.Accounts, before.Transactions, before.Entries)
@@ -266,7 +301,7 @@ func run(cfg config) (bool, error) {
 	}
 	listener, err := net.Listen("tcp", cfg.ProxyAddr)
 	if err != nil {
-		return false, err
+		return report{}, err
 	}
 	proxyServer := &http.Server{Handler: proxy}
 	go proxyServer.Serve(listener)
@@ -313,14 +348,14 @@ func run(cfg config) (bool, error) {
 	<-progressDone
 	<-samplerDone
 	if err := <-killDone; err != nil {
-		return false, fmt.Errorf("restart server: %w", err)
+		return report{}, fmt.Errorf("restart server: %w", err)
 	}
 
 	// --- verify, straight from the database -----------------------------------
 	fmt.Println("workload finished, verifying...")
 	verification, err := verify(ctx, admin, w)
 	if err != nil {
-		return false, fmt.Errorf("verify: %w", err)
+		return report{}, fmt.Errorf("verify: %w", err)
 	}
 
 	r := buildReport(ctx, admin, cfg, runID, startedAt, elapsed, w, server, proxy, dbTerminated.Load(), verification)
@@ -331,10 +366,10 @@ func run(cfg config) (bool, error) {
 	reportPath := filepath.Join(cfg.Out, "chaos-"+runID+".json")
 	out, _ := json.MarshalIndent(r, "", "  ")
 	if err := os.WriteFile(reportPath, append(out, '\n'), 0o644); err != nil {
-		return false, err
+		return report{}, err
 	}
 	printSummary(r, reportPath)
-	return r.Passed, nil
+	return r, nil
 }
 
 // sizes is the row count of the three main tables.
@@ -538,6 +573,9 @@ type report struct {
 		RetryableResponses      int64 `json:"retryable_responses"`
 		Retries                 int64 `json:"retries"`
 		ProxyUpstreamErrors     int64 `json:"proxy_upstream_errors"`
+		// NeverInjected names the faults that were switched on but did not
+		// happen once. Not empty makes the run invalid.
+		NeverInjected []string `json:"switched_on_but_never_injected"`
 	} `json:"faults"`
 	Verification verification `json:"verification"`
 	Violations   struct {
@@ -547,7 +585,8 @@ type report struct {
 		UnresolvedOperations       int64    `json:"unresolved_operations"`
 		Details                    []string `json:"details"`
 	} `json:"violations"`
-	Passed bool `json:"passed"`
+	Verdict string `json:"verdict"` // PASS, FAIL or INVALID
+	Passed  bool   `json:"passed"`
 }
 
 func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string, startedAt time.Time, elapsed time.Duration,
@@ -608,7 +647,12 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 		r.Violations.Details = []string{}
 	}
 
-	r.Passed = v.Reconciliation.OK &&
+	r.Faults.NeverInjected = unfiredFaults(cfg, r.Faults.ServerKills, r.Faults.DBConnectionsTerminated)
+	if r.Faults.NeverInjected == nil {
+		r.Faults.NeverInjected = []string{}
+	}
+
+	correct := v.Reconciliation.OK &&
 		v.AccountsChecked == w.data.size() &&
 		v.BalanceDrift == 0 &&
 		v.Duplicates == 0 &&
@@ -618,14 +662,20 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 		r.Violations.KeyReuseAccepted == 0 &&
 		r.Violations.UnexpectedAnswers == 0 &&
 		r.Violations.UnresolvedOperations == 0
+	// A wrong ledger outranks an invalid run: it is the more important news.
+	switch {
+	case !correct:
+		r.Verdict = verdictFail
+	case len(r.Faults.NeverInjected) > 0:
+		r.Verdict = verdictInvalid
+	default:
+		r.Verdict = verdictPass
+	}
+	r.Passed = r.Verdict == verdictPass
 	return r
 }
 
 func printSummary(r report, path string) {
-	verdict := "PASS"
-	if !r.Passed {
-		verdict = "FAIL"
-	}
 	fmt.Printf(`
 ==================== chaos run %s: %s ====================
 dataset %q (%s profile)
@@ -653,7 +703,7 @@ verification
   unexpected / unresolved   %d / %d
 report: %s
 `,
-		r.RunID, verdict,
+		r.RunID, r.Verdict,
 		r.Dataset.Name, r.Config.Profile,
 		r.Dataset.Before.Accounts, r.Dataset.Before.Transactions, r.Dataset.Before.Entries,
 		r.Workload.Succeeded+r.Workload.Refused, r.Workload.Succeeded, r.Workload.Refused,
@@ -673,6 +723,9 @@ report: %s
 		path)
 	for _, d := range r.Violations.Details {
 		fmt.Println("  violation:", d)
+	}
+	for _, reason := range r.Faults.NeverInjected {
+		fmt.Println("  not tested:", reason)
 	}
 
 	fmt.Printf("server's database connections during the run (average of %d configured):\n", r.Config.ServerDBConns)

@@ -109,6 +109,11 @@ answer. Afterwards the harness reads the database directly and requires:
 balances equal to its own bookkeeping to the cent, no transfer committed twice,
 no acknowledged transfer missing, and a clean reconciliation.
 
+A run only counts if it tested what it was set up to test. If server kills or
+database disconnects are switched on and not one happened, the harness reports
+the run as `INVALID` and exits with an error, even though the ledger checked
+out.
+
 The harness is checked too: with the idempotency layer switched off in the
 server, the same run fails with duplicate transfers and balance drift.
 

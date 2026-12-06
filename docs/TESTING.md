@@ -103,6 +103,18 @@ Duplicates are found by a unique marker in each transaction's description, not
 through the idempotency table, so the check does not rely on the mechanism it
 is testing.
 
+A run has three possible verdicts:
+
+| Verdict | Exit status | Meaning |
+|---------|-------------|---------|
+| `PASS` | 0 | Every check above holds, and every fault that was switched on happened at least once |
+| `FAIL` | 1 | A check does not hold: the ledger is wrong |
+| `INVALID` | 3 | The checks hold, but server kills or database disconnects were switched on and never happened, so the run did not test them |
+
+`INVALID` exists because a short run can end before the first kill and would
+otherwise report success (FINDINGS.md, section 8). Make the run longer or the
+faults more frequent (`-kill-every`, `-db-kill-every`).
+
 ### Dataset and workload profiles
 
 Before the clock starts the harness loads a dataset with set-based SQL:

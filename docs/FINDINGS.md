@@ -166,6 +166,11 @@ per row; each cell lists the three values in ascending order.
   database.
 - Fix: the `chaos-smoke` target passes `-kill-every 1s -db-kill-every 1s`.
   The harness defaults are unchanged; they suit runs of a minute or more.
+- Second fix, so that this cannot happen silently again: the harness now
+  ends with the verdict `INVALID` (exit status 3) when server kills or
+  database disconnects are switched on and not one happened. Checked: 5,000
+  transfers with the default intervals now end `INVALID`; `make chaos-smoke`
+  ends `PASS` with 2 kills and 35 terminated connections.
 - Not yet verified: how long the smoke run takes on a GitHub Actions runner,
   which has fewer cores.
 

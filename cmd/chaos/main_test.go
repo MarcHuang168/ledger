@@ -4,7 +4,39 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
+
+// A fault that is switched on must have happened at least once, or the run
+// has not tested it and may not count as passed.
+func TestUnfiredFaults(t *testing.T) {
+	on := config{KillEvery: 5 * time.Second, DBKillEvery: 7 * time.Second}
+	for _, tc := range []struct {
+		name               string
+		cfg                config
+		kills, terminated  int64
+		wantUnfired        int
+		wantMentionedFlags []string
+	}{
+		{"both fired", on, 2, 13, 0, nil},
+		{"neither fired", on, 0, 0, 2, []string{"-kill-every 5s", "-db-kill-every 7s"}},
+		{"only kills fired", on, 1, 0, 1, []string{"-db-kill-every 7s"}},
+		{"only disconnects fired", on, 0, 9, 1, []string{"-kill-every 5s"}},
+		{"both switched off", config{}, 0, 0, 0, nil},
+		{"kills off, disconnects fired", config{DBKillEvery: time.Second}, 0, 4, 0, nil},
+	} {
+		got := unfiredFaults(tc.cfg, tc.kills, tc.terminated)
+		if len(got) != tc.wantUnfired {
+			t.Errorf("%s: %d unfired faults %q, want %d", tc.name, len(got), got, tc.wantUnfired)
+			continue
+		}
+		for _, flag := range tc.wantMentionedFlags {
+			if !strings.Contains(strings.Join(got, "\n"), flag) {
+				t.Errorf("%s: %q does not name %s", tc.name, got, flag)
+			}
+		}
+	}
+}
 
 // The URL handed to the server must mean the same as the one the harness was
 // given. A space re-encoded as "+" once broke the options parameter.
