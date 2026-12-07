@@ -14,6 +14,13 @@ each on a freshly created database. Three identical runs differed by about 1%
 (2945 / 2962 / 2978 transfers/s), with one outlier of 9% seen later, which is
 why single runs are not trusted.
 
+**Added after section 9:** the median of 3 is not enough when two variants
+are compared. Identical binaries measured forty minutes apart differed by 8%.
+In sections 2, 3 and 6 the "before" and "after" runs were taken one block
+after the other, not in turns, so a difference of less than about 10% in
+those sections may be drift and is marked as unreliable there. From section 9
+on, variants are run in turns in one session.
+
 All figures in sections 1-4 use the `uniform` profile (random two-party
 transfers, no history in the database). They were taken to locate
 bottlenecks. They are not the headline numbers.
@@ -38,6 +45,10 @@ is a single run, so the size of the drop is uncertain, but there was no gain.
 A transfer is about a dozen round trips to the database, and the port did not
 remove any (it added one, to release the savepoint).
 
+> Unreliable (see Method): the two figures were not measured in turns and
+> differ by 11%, about the size of the drift seen in section 9. "No gain" is
+> all that can be said; whether pgx was slower is not known.
+
 ## 3. With few accounts the limit is row locks, not connections
 
 200,000 transfers, no faults, no hot pair. Transfers/s:
@@ -56,6 +67,12 @@ remove any (it added one, to release the savepoint).
 - Once contention is gone, more connections do help (+32%), but not
   linearly: time per transfer inside the database grows from about 9 ms to
   about 14 ms. What saturates next has not been measured.
+
+> Partly unreliable (see Method): the four cells were not measured in turns.
+> The +19% and +32% are larger than the drift and can be trusted in
+> direction. The +4.5% from doubling the pool at 100 accounts is inside the
+> drift: "doubling the pool did not help much" stands, the exact figure does
+> not.
 
 ## 4. Bug: the test suite failed when run on many cores
 
@@ -131,6 +148,15 @@ locks are held. Same conditions as section 5.
 - The change is kept: it is one function, it helps a little everywhere, and
   nothing got worse except the median with a single fee account, where the
   queue is the whole story anyway.
+
+> Unreliable (see Method), and corrected in section 10. The before and after
+> columns were not measured in turns, and +6% and +12% are inside the drift.
+> Measured in turns the gain is larger: about +25% with one fee account and
+> +21% with sixteen. So "1.06x" and the conclusion drawn from it, that network
+> round trips are not what keeps a hot row locked, are wrong: round trips
+> account for a good part of it. The `synchronous_commit` diagnostic compared
+> two single runs 1% apart, which cannot rule the disk flush in or out; it
+> only shows the flush is not most of the 2.1 ms.
 
 ## 7. Bug: the harness changed the meaning of the database URL
 
@@ -275,6 +301,45 @@ run again on config B, taking turns, three rounds:
 - Toxiproxy v2.13.0 needs Go 1.27, so `go.mod` now says `go 1.27.0`.
 - Not covered: a link that goes silent without closing connections.
 
+## 10. Batching the write statements, measured again in turns
+
+Section 6 reported +6% and +12% from sending the three write statements as
+one batch, from runs that were not taken in turns. To check, a control server
+was built from the current code with only that change undone (the three
+statements sent one at a time), and the two servers were run in turns in the
+order U B B U B U U B (U = unbatched control, B = batched, the current code),
+four runs each per condition, no faults, same harness binary.
+
+| Condition | Unbatched, writes/s | Batched, writes/s | Gain (medians) | p99 | Waiting for a row lock |
+|---|---|---|---|---|---|
+| `marketplace`, 16 fee accounts (dataset `m16`), 60,000 writes | 1832 / 1783 / 1905 / 1831 | 2183 / 2127 / 2344 / 2237 | 1832 -> 2210, +21% | 70.0 -> 52.3 ms | 13.7 -> 11.3 |
+| `uniform`, 2,000 accounts, no hot pair, 64 connections, 200,000 transfers | 4536 / 4454 / 4516 / 4477 | 5348 / 5184 / 5291 / 5483 | 4497 -> 5320, +18% | 22.0 -> 18.1 ms | 1.4 -> 1.2 |
+| `marketplace`, 1 fee account (dataset `m1`), 60,000 writes, first six runs | 535 / 424 / 530 | 680 / 611 / 665 | 530 -> 665, +25% | 405.1 -> 285.7 ms | 29.4 -> 28.7 |
+
+- Batching is a real gain in all three conditions; in the first two the
+  slowest batched run is faster than the fastest unbatched one. The change
+  stays.
+- The gain is two to four times what section 6 reported. Those figures were
+  taken on different occasions and understated it.
+- With one fee account the hot row now turns over about 545 payments/s
+  (665 writes/s, 82% of them payments), 1.8 ms each, against about 435
+  unbatched. Expected in section 6: up to 1.5x. Measured: 1.25x. Network round
+  trips under the lock do matter.
+- As section 6 saw, with one fee account the median gets worse (25.7 ->
+  37.4 ms) while p99 gets better: more requests are in the queue at any time,
+  and the queue moves faster.
+- **The last two `m1` runs are left out of the table.** Both were about half
+  as fast as the others: 256 writes/s unbatched, then 277 batched (so batched
+  was ahead in all four adjacent pairs: +27%, +44%, +25%, +8%). The fourth
+  run (424) was also slow. PostgreSQL autovacuumed `idempotency_keys` during
+  the fourth run and `accounts` during the seventh. Whether that is the cause
+  was not tested. Guess, unverified: dead versions of the fee account's row,
+  which is updated in every payment, pile up and make each access to it
+  slower until vacuum removes them; if so, this is also a candidate for the
+  time the hot row stays locked (section 6).
+- The datasets `m1` and `m16` each grew by 8 runs of 60,000 writes during
+  this test.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular
@@ -283,3 +348,6 @@ run again on config B, taking turns, three rounds:
 - What limits the database beyond 64 connections.
 - Why identical binaries measured 8% apart forty minutes later (section 9).
   The final figures must be taken with the variants run in turns.
+- Why two `marketplace` runs with one fee account in a row were half as fast
+  as the rest, for both variants (section 10), and whether dead versions of
+  the hot row are involved.
