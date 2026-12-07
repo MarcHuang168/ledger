@@ -59,8 +59,11 @@ load() {
 	bin/chaos -database-url "$(url $SEED_DB)" -out "$OUT" -load-only \
 		-profile marketplace -dataset $DATASET -fee-accounts "$FEE_ACCOUNTS" \
 		-customers "$CUSTOMERS" -merchants "$MERCHANTS" -history "$HISTORY"
-	# So that every copy starts without pending cleanup work.
-	docker exec "$DB_CONTAINER" psql -q -U postgres -d $SEED_DB -c 'VACUUM (FREEZE, ANALYZE)' -c 'CHECKPOINT'
+	# So that every copy starts without pending cleanup work. PARALLEL 0
+	# because a parallel vacuum asks for more shared memory than the 64 MB
+	# a Docker container has by default, and fails.
+	docker exec "$DB_CONTAINER" psql -q -v ON_ERROR_STOP=1 -U postgres -d $SEED_DB \
+		-c 'VACUUM (FREEZE, ANALYZE, PARALLEL 0)' -c 'CHECKPOINT'
 	sql -c "SELECT 'loaded: ' || pg_size_pretty(pg_database_size('$SEED_DB'))"
 }
 

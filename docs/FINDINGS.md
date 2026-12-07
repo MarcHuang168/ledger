@@ -441,11 +441,156 @@ the measurement between them is discarded and repeated. Because the
 benchmark alone spread over 5.9% above, two discarded runs in a row widen
 the limit to 8%, and the results state the spread that was seen.
 
+## 13. Final figures: marketplace profile, 1,000,000 customers
+
+Taken on 7 December with `scripts/measure.sh` (TESTING.md, "Taking the
+figures in the README"). These are the numbers in the README.
+
+**Dataset.** 1,000,000 customers, 1,000 merchants, one fee account,
+10,000,000 past payments: 1,001,002 accounts, 21,000,000 transactions,
+52,000,000 entries, 13 GB. Loading took 1,565 s.
+
+**One copy instead of one load per run.** The plan was to load the dataset
+again for every run. The loader draws random numbers, so every load would
+have produced different data, and at 26 minutes a load is longer than a run.
+Instead the dataset was loaded once into a template database and every run
+got a copy (`CREATE DATABASE ... TEMPLATE ... STRATEGY FILE_COPY`), which is
+the same starting point byte for byte.
+
+**Each run** is bracketed by the calibration benchmark of section 12 and is
+discarded if the benchmark before and after differ by more than 5%.
+
+### Bug: the template was not vacuumed, and the script did not notice
+
+`measure.sh load` ends with `VACUUM (FREEZE, ANALYZE)` on the template. It
+failed:
+
+    ERROR:  could not resize shared memory segment "/PostgreSQL.2375541596"
+    to 67128672 bytes: No space left on device
+
+A parallel vacuum allocates its working memory (`maintenance_work_mem`,
+64 MB) in shared memory, and a Docker container has 64 MB of `/dev/shm` by
+default. That `psql` call was the only one in the script without
+`ON_ERROR_STOP`, so the script carried on. It was found by reading the log
+after the first set of runs was finished.
+
+State of the template during the first set: only autovacuum had cleaned it,
+during the load. 85% of the pages of `entries` and 92% of `transactions`
+were marked all-visible, nothing was frozen, and `accounts` had 38,637 dead
+rows on record. Nothing touched the template between the end of the load and
+the last run of the set (no autovacuum, by `pg_stat_user_tables`), so the
+runs of the first set did start from the same state. It was just not the
+state the procedure describes.
+
+Fix: `ON_ERROR_STOP` on that call and `VACUUM (FREEZE, ANALYZE, PARALLEL 0)`.
+The same command was then run on the existing template (15 s; every page
+all-visible afterwards) and all runs were repeated as a second set. The
+dataset was not loaded again.
+
+### First set: template not vacuumed (11:43 to 13:54)
+
+A video app was running; other programs used about 1.5 cores until 13:30.
+
+| Run | Calibration before / after | Difference | | Writes/s | Write p99 | Reads/s |
+|---|---|---|---|---|---|---|
+| no faults 1 | 5118 / 5082 | 0.7% | valid | 696 | 290 ms | 1,391 |
+| no faults 2 | 5085 / 5123 | 0.7% | valid | 706 | 287 ms | 1,411 |
+| no faults 3 | 5112 / 5242 | 2.5% | valid | 697 | 287 ms | 1,395 |
+| faults 1 | 5127 / 5158 | 0.6% | valid | 436 | 459 ms | 837 |
+| faults 2 | 5043 / 5147 | 2.1% | valid | 438 | 467 ms | 841 |
+| faults 3, first attempt | 5061 / 5850 | 15.6% | discarded | 441 | 458 ms | 846 |
+| faults 3, second attempt | 5756 / 5469 | 5.0% | valid | 474 | 408 ms | 911 |
+
+Medians of the valid runs: 697 writes/s without faults, 438 with.
+
+Between 13:30 and 13:40 the CPU used by other programs fell from about 1.5
+cores to about 0.3, and the calibration rose from about 5,100 to about
+5,800. That is what discarded the first attempt of "faults 3"; the attempt
+itself (441) agrees with the two runs before it. The second attempt ran on
+the faster machine and is 8% above them. The bracket rule compares before
+and after one run. It does not catch a change between runs, so the three
+valid fault runs of this set were not taken in the same machine state.
+
+### Second set: template vacuumed (13:57 to 15:35). These are the README figures.
+
+Other programs used between 0.2 and 2.8 cores (5-minute averages), most of
+it in bursts between 14:05 and 14:30.
+
+| Run | Calibration before / after | Difference | Limit | | Writes/s | Write p50 / p99 | Reads/s | Read p50 / p99 |
+|---|---|---|---|---|---|---|---|---|
+| no faults 1, first attempt | 5688 / 5345 | 6.0% | 5% | discarded | 747 | 31.9 / 259 ms | 1,494 | 14.2 / 30.9 ms |
+| no faults 1, second attempt | 5464 / 5335 | 2.4% | 5% | valid | 721 | 31.8 / 276 ms | 1,442 | 14.8 / 32.0 ms |
+| no faults 2 | 5448 / 5554 | 1.9% | 5% | valid | 732 | 32.7 / 269 ms | 1,463 | 14.5 / 31.9 ms |
+| no faults 3, first attempt | 5444 / 5812 | 6.8% | 5% | discarded | 749 | 32.3 / 261 ms | 1,498 | 14.2 / 30.9 ms |
+| no faults 3, second attempt | 5510 / 5806 | 5.4% | 5% | discarded | 742 | 32.1 / 264 ms | 1,485 | 14.3 / 31.0 ms |
+| no faults 3, third attempt | 5730 / 5701 | 0.5% | 8% | valid | 754 | 32.6 / 254 ms | 1,508 | 14.1 / 30.6 ms |
+| faults 1 | 5609 / 5561 | 0.9% | 8% | valid | 475 | 24.7 / 399 ms | 912 | 17.8 / 41.7 ms |
+| faults 2 | 5737 / 5884 | 2.6% | 8% | valid | 477 | 24.7 / 384 ms | 915 | 17.7 / 40.8 ms |
+| faults 3 | 5772 / 5726 | 0.8% | 8% | valid | 467 | 24.9 / 419 ms | 896 | 17.9 / 41.6 ms |
+
+Medians of the valid runs: 732 writes/s without faults (721 to 754), 475
+with (467 to 477).
+
+- **The limit.** "No faults 3" was discarded twice in a row at 5%, so the
+  limit became 8% for the last four runs, as the rule says. None of them
+  needed it: every accepted run of both sets was within 5.0%.
+- **Spread of the calibration.** 5,335 to 5,884 in this set (10%); 5,043 to
+  5,850 in the first set (16%), and 5,043 to 5,242 (4%) while the video app
+  ran steadily. Differences below about 10% between these figures and a
+  rerun on this machine mean nothing.
+- **The discarded runs are not outliers.** The three discarded no-fault runs
+  gave 742 to 749, inside the range of the valid ones. The rule rejects a
+  run because the machine changed during it, not because the result looks
+  wrong.
+
+**Faults in the second set**, per run:
+
+| | faults 1 | faults 2 | faults 3 |
+|---|---|---|---|
+| Committed / refused for insufficient funds | 490,029 / 9,971 | 490,026 / 9,974 | 490,023 / 9,977 |
+| Server kills | 192 | 195 | 198 |
+| DB connections terminated | 2,233 | 2,075 | 2,161 |
+| DB link cuts / slow periods | 87 / 65 | 96 / 65 | 89 / 71 |
+| Requests / responses dropped | 16,833 / 33,534 | 16,658 / 33,679 | 16,575 / 33,244 |
+| Client retries (after the client's own timeout) | 117,426 (1,518) | 118,631 (1,508) | 117,289 (1,513) |
+| Duplicate groups / key reuse probes | 25,140 / 4,965 | 25,129 / 4,979 | 25,127 / 4,970 |
+| Reads succeeded / failed | 959,682 / 40,318 | 959,732 / 40,268 | 959,893 / 40,107 |
+| Balance drift, duplicates, lost, violations | 0 | 0 | 0 |
+
+All 16 runs of both sets, discarded ones included, passed verification:
+reconciliation clean, no drift, no transfer committed twice, none lost. The
+first set's fault runs injected 52,397 to 53,103 faults each.
+
+Reads are not retried by the harness, so the 4% that failed are the reads
+that met a dead server or a lost response.
+
+**What the figures say.**
+
+- Faults cost about a third of the throughput (475 against 732) and raise
+  the write p99 from 269 ms to 399 ms. The p50 is lower with faults (25 ms
+  against 33 ms), and the average number of connections waiting for a row
+  lock falls from 28.7 to about 24 of 32. Guess, not tested: clients that
+  are waiting to retry are not queueing for the fee account's row lock, so
+  the queue the others stand in is shorter.
+- The single fee account is still the limit, as in section 5: 28.7 of 32
+  connections wait for a row lock when there are no faults.
+- Section 5 measured 100,000 customers and 1,000,000 past payments. These
+  runs have ten times the data. The two were taken days apart and are not
+  compared here.
+
+**Did the missing vacuum matter?** Not measured properly: the two sets were
+taken one after the other, not in turns, and the machine was faster during
+the second. The first set is 5% (no faults) and 8% (faults) below the
+second, and its calibration was 7% to 12% lower. The one fault run of the
+first set that ran on the faster machine gave 474, the same as the second
+set's 467 to 477. Guess: the vacuum made no visible difference and the gap
+between the sets is the machine. It would take runs in turns from two
+templates to know.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular
   merchants, and how to shorten the time a hot row stays locked.
-- Final figures with faults injected, on a freshly loaded dataset per run.
 - What limits the database beyond 64 connections.
 - Why identical binaries measured 8% apart forty minutes later (section 9).
   The final figures must be taken with the variants run in turns.
@@ -455,3 +600,8 @@ the limit to 8%, and the results state the spread that was seen.
 - What lowered the virtual machine to background priority while the game
   was running (section 12; Game Mode is a guess), and what caused the 8%
   drift of section 9 before the game was started.
+- Whether vacuuming the template changes the figures (section 13: the two
+  sets were not run in turns).
+- The bracket rule does not catch the machine changing between two runs of
+  one set (section 13, first set). Comparing each run's calibration with the
+  set's first one would.

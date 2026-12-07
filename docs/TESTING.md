@@ -180,7 +180,8 @@ wrong (FINDINGS.md, sections 9 and 12).
 - **Same start.** The dataset is loaded once into a template database. Every
   run works on a copy made with `CREATE DATABASE ... TEMPLATE`. Loading again
   for each run would give each one different data, because the loader uses
-  random numbers.
+  random numbers. The template is vacuumed and frozen after loading, so no
+  copy starts with cleanup work left over from the load.
 - **Same machine state.** A fixed short benchmark (`uniform` profile, 2,000
   accounts, 200,000 transfers, no faults) runs before and after every run. If
   the two differ by more than 5%, something else was using the machine: the

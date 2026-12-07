@@ -140,16 +140,59 @@ top of `cmd/chaos/profiles.go`.
 
 ### Results
 
-Numbers go here once measured on a named machine; none are estimates.
+Measured on 7 December 2026 with `scripts/measure.sh`; nothing here is an
+estimate. `marketplace` profile on a dataset of 1,000,000 customers, 1,000
+merchants, one fee account and 10,000,000 past payments (1,001,002 accounts,
+21,000,000 transactions, 52,000,000 entries, 13 GB). Every run started from an
+identical copy of that database.
 
-| Metric | Value |
-|--------|-------|
-| Transfers | _pending_ |
-| Faults injected (kills / dropped requests / dropped responses / DB disconnects) | _pending_ |
-| Balance drift | _pending_ |
-| Duplicate transfers | _pending_ |
-| Throughput, no faults (transfers/s, single node) | _pending_ |
-| p99 latency, no faults | _pending_ |
+**Correctness with faults.** Three runs of 500,000 write operations each, all
+faults switched on:
+
+| | Total of the three runs |
+|---|---|
+| Write operations | 1,500,000 (1,470,078 committed, 29,922 refused for insufficient funds) |
+| Faults injected | 158,050 |
+| - server killed with `SIGKILL` | 585 |
+| - requests lost before the server | 50,066 |
+| - responses lost after the commit | 100,457 |
+| - database connections terminated by PostgreSQL | 6,469 |
+| - database link cut / slowed down | 272 / 201 |
+| Client retries | 353,346 |
+| Requests sent three times at once | 75,396 groups |
+| Balance drift | 0 cents across 1,001,001 accounts |
+| Transfers committed twice | 0 |
+| Acknowledged transfers missing | 0 |
+| Reconciliation | clean in all three runs |
+
+**Speed.** Median of three runs, range in brackets. One node; the server, the
+load generator and PostgreSQL share one machine.
+
+| | No faults (200,000 writes per run) | With faults (500,000 writes per run) |
+|---|---|---|
+| Writes/s | 732 (721 to 754) | 475 (467 to 477) |
+| Write latency p50 / p99 | 33 ms / 269 ms | 25 ms / 399 ms |
+| Reads/s, at the same time | 1,463 | 912 |
+| Read latency p50 / p99 | 15 ms / 32 ms | 18 ms / 42 ms |
+
+With faults the latency includes the client's retries. What limits the
+throughput is the single fee account that every payment credits: on average
+24 to 29 of the server's 32 database connections were waiting for a row lock
+(see "hot accounts" in [docs/DESIGN.md](docs/DESIGN.md)).
+
+**Conditions.** Apple M5 Max (18 cores, 64 GB), macOS 27.2; Go 1.27.3;
+PostgreSQL 16.16 with default settings (`fsync` and `synchronous_commit` on)
+in Docker, in a Colima virtual machine with 8 CPUs and 8 GB; 64 concurrent
+clients, 32 database connections, two reads after every write. The machine
+was a desktop in use: other programs took between 0.2 and 2.8 cores. A fixed
+short benchmark ran before and after every run, and a run was discarded and
+repeated when the two differed by more than 5%; that happened to three of
+nine attempts. Over the whole session the benchmark ranged from 5,335 to 5,884
+transfers/s, so differences of less than about 10% between these figures and
+a rerun mean nothing. An earlier set of the same runs that day, taken while
+a video app used about 1.5 cores and before the dataset had been vacuumed,
+gave 697 writes/s without faults and 438 with.
+[docs/FINDINGS.md](docs/FINDINGS.md), section 13, lists every run.
 
 Each run writes `results/chaos-<run>.json` with the full configuration,
 environment and counters.
