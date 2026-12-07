@@ -336,7 +336,9 @@ four runs each per condition, no faults, same harness binary.
   was not tested. Guess, unverified: dead versions of the fee account's row,
   which is updated in every payment, pile up and make each access to it
   slower until vacuum removes them; if so, this is also a candidate for the
-  time the hot row stays locked (section 6).
+  time the hot row stays locked (section 6). **That guess was wrong for runs
+  seven and eight:** a game had been started on the machine 42 seconds before
+  run seven (section 12). The slow fourth run is still unexplained.
 - The datasets `m1` and `m16` each grew by 8 runs of 60,000 writes during
   this test.
 
@@ -369,10 +371,71 @@ points them at an existing server instead.
   behind (the reaper removed it within 10 s); a test that needs no database
   starts no container.
 - Not yet verified: the same on a GitHub Actions runner.
-- Seen on the way, not explained: the `internal/ledger` tests took 7 to 9 s
-  in the morning and 14 to 17 s in the afternoon, with the old and the new
-  `testdb` alike, on an otherwise idle machine. The slowdown began around the
-  time of the two slow runs in section 10.
+- Seen on the way: the `internal/ledger` tests took 7 to 9 s in the morning
+  and 14 to 17 s later, with the old and the new `testdb` alike. The slowdown
+  began around the time of the two slow runs in section 10. Explained in
+  section 12: a game was running on the machine.
+
+## 12. Where the drift came from: other programs on the fast cores
+
+The slowdowns of sections 10 and 11 were investigated the same day.
+
+**The machine.** The Apple M5 Max has 6 "Super" cores and 12 slower
+"Performance" cores, and no efficiency cores. Measured with one busy thread:
+
+| One busy thread | Speed (perl loop, million iterations/s) |
+|---|---|
+| On the host, normal priority (runs on a Super core) | 124.2 |
+| On the host, background priority (`taskpolicy -b`, runs on a Performance core) | 42.4 |
+| Inside the Docker virtual machine, normal priority | 110.4 |
+
+A thread that macOS treats as background work is 2.9 times slower. The
+virtual machine has 8 virtual CPUs for 6 Super cores: with all 8 busy the
+Super cores are at 100% and the rest spills onto Performance cores. During
+the benchmark the Super cores are 98% busy. They are the scarce resource, so
+any other program that uses them slows the measurement down.
+
+**What happened.** All times are local, 7 December.
+
+| Time | Event | Speed |
+|---|---|---|
+| 10:50:06 | A game client is started on the machine | |
+| from 10:50:48 | Last two `m1` runs of section 10 | half: 256 and 277 writes/s |
+| 11:02 | All processes of the virtual machine have scheduling priority 4 (background) | |
+| 11:05 to 11:15 | `internal/ledger` tests | 14 to 17 s instead of 7 to 9 s |
+| from 11:18 | Priority back at 31; game client still open, using 1.7 cores | config B: 5075 transfers/s |
+| 11:20 to 11:23 | Game closed | |
+| 11:22 | `internal/ledger` tests | 7.8 s |
+| 11:29 to 11:30 | Config B, three runs, no game | 5226 / 5223 / 5184 |
+
+Config B (section 9) with the same binaries gave 5302 and 5320 in the
+morning, so the speed is back within 2%.
+
+- **Ruled out: thermal throttling.** The system's thermal pressure level was
+  0 (nominal) at every probe, with the game running and under 8 busy
+  threads, and no thermal warning is on record. Only the present can be
+  checked this way, not the morning.
+- **Ruled out: the virtual machine going stale.** Speed had recovered before
+  Colima was restarted. After the restart the first six runs were 5057 /
+  4960 / 4996 / 5105 / 4994 / 4935, slower than before it, and only then
+  5226 / 5223 / 5184.
+- **The halving goes with the background priority, not with the game's CPU
+  use.** With the game client open and the virtual machine at normal
+  priority, config B ran at 5075, 4% below normal. The half-speed runs
+  coincide with priority 4. Guess, not verified: macOS Game Mode, which
+  lowers background processes while a game is full screen.
+- **Not explained: the 8% drift of section 9**, which happened before the
+  game was started. Other desktop programs used between 1.5 and 2.2 cores
+  during the probes, and the nine runs without the game after the restart
+  spread over 5.9% (4935 to 5226). The runs with more CPU going to other
+  programs were the slower ones, but that is six data points.
+
+**Consequence for measuring.** A comparison is only valid if the machine was
+in the same state for both sides. From here on every measurement is bracketed
+by a fixed short benchmark (config B: `uniform`, 2,000 accounts, no hot
+pair, 64 connections, 200,000 transfers, no faults, on its own scratch
+database). If the benchmark before and the one after differ by more than 5%,
+the measurement between them is discarded and repeated.
 
 ## Open
 
@@ -382,10 +445,9 @@ points them at an existing server instead.
 - What limits the database beyond 64 connections.
 - Why identical binaries measured 8% apart forty minutes later (section 9).
   The final figures must be taken with the variants run in turns.
-- Why two `marketplace` runs with one fee account in a row were half as fast
-  as the rest, for both variants (section 10), and whether dead versions of
-  the hot row are involved.
-- Whether the drift comes from the virtual machine Docker runs in. A lead,
-  not verified: its process runs at scheduling priority 4, which macOS uses
-  for background work, while ordinary processes run at 31. This has to be
-  settled before the final figures are taken.
+- Whether dead versions of the hot fee account row slow it down (raised in
+  section 10; not the cause of the two slow runs there, not tested
+  otherwise).
+- What lowered the virtual machine to background priority while the game
+  was running (section 12; Game Mode is a guess), and what caused the 8%
+  drift of section 9 before the game was started.
