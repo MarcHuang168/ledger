@@ -35,6 +35,13 @@ make db          # PostgreSQL 16 in Docker
 make run         # server on :8080 (applies the schema on startup)
 ```
 
+Or without Go, everything in containers (the image is 29 MB and runs as a
+non-root user):
+
+```sh
+docker compose up --build   # PostgreSQL 16 and the server on :8080
+```
+
 ```sh
 # A funding account (may go negative) and a customer account.
 curl -s -X POST localhost:8080/accounts -d '{"name":"funding","currency":"USD","allow_negative":true}'
@@ -212,6 +219,8 @@ internal/testdb/   PostgreSQL in Docker for the tests, a fresh database for each
 migrations/        SQL schema (embedded in the binary)
 docs/              DESIGN.md, TESTING.md, FINDINGS.md
 Makefile           the targets used in this README (`make help` lists them)
+Dockerfile         the server image: static binary on distroless
+docker-compose.yml PostgreSQL and the server together
 .github/workflows/ CI: gofmt, go vet, tests with -race, a short chaos run
 ```
 

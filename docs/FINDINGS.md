@@ -587,6 +587,32 @@ set's 467 to 477. Guess: the vacuum made no visible difference and the gap
 between the sets is the machine. It would take runs in turns from two
 templates to know.
 
+## 14. Dockerfile and docker-compose.yml, run for the first time
+
+Both had been written without Docker at hand. Run on 7 December (Docker
+29.5.2 in Colima, Docker Compose 5.8.0), under a separate project name and
+with `LEDGER_DB_PORT=5433` so as not to collide with the development
+database. Neither file needed a change.
+
+| Check | Result |
+|---|---|
+| `docker build .` | Builds in 55 s including the base image downloads; `golang:1` is Go 1.27.4, new enough for `go.mod` |
+| Image | 29.4 MB, runs as user 65532 (non-root) |
+| `docker compose up --build -d --wait` | PostgreSQL becomes healthy, then the server starts and applies the schema; `/healthz` answers 200 |
+| Create two accounts, transfer 1000, send the transfer again | 201, then 201 with `Idempotent-Replayed: true` and the same transaction; balance 1000 |
+| Same key, different amount | 422 |
+| `/admin/reconciliation`, and `bin/recon` from the host against port 5433 | `ok: true`, exit status 0 |
+| `docker stop` on the server | Logs "shutting down", exits with status 0 in 0.1 s |
+| `docker compose up -d --wait db` | Starts PostgreSQL alone |
+
+What was wrong was the comment at the top of `docker-compose.yml`: it said
+the `db` service was for the tests and the chaos harness. The tests start
+their own PostgreSQL (section 11), and the Makefile's chaos targets address
+the container `ledger-db` by name, which Compose does not create. The comment
+now says what the file is for, and the README mentions it.
+
+Not checked: the image is not built in CI.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular

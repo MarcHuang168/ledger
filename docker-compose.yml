@@ -1,6 +1,11 @@
-# `docker compose up -d --wait db` starts only PostgreSQL (for tests, the
-# chaos harness and running the server from source).
-# `docker compose up --build` starts PostgreSQL and the ledger server.
+# Runs the service in containers, without Go on the machine:
+#
+#   docker compose up --build        PostgreSQL and the ledger server on :8080
+#   docker compose up -d --wait db   PostgreSQL only
+#
+# Development uses a container of its own instead (`make db`), because the
+# chaos targets address it by name. Both publish port 5432: while that one is
+# running, start this with LEDGER_DB_PORT=5433.
 services:
   db:
     image: postgres:16
