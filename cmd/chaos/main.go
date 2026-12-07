@@ -89,6 +89,7 @@ type config struct {
 	Timeout        time.Duration `json:"-"`
 	Seed           uint64        `json:"seed"`
 	NoFaults       bool          `json:"no_faults"`
+	LoadOnly       bool          `json:"-"`
 	ServerDBConns  int           `json:"server_db_max_conns"`
 
 	// Durations again, as strings, so the JSON report is readable.
@@ -140,10 +141,12 @@ func parseFlags() config {
 	flag.DurationVar(&c.Timeout, "timeout", 2*time.Second, "client timeout per attempt")
 	flag.Uint64Var(&c.Seed, "seed", 1, "seed for the workload's random choices")
 	flag.BoolVar(&c.NoFaults, "no-faults", false, "disable every fault: plain throughput and latency benchmark")
+	flag.BoolVar(&c.LoadOnly, "load-only", false, "load the dataset and stop, to prepare a database that later runs are copied from")
 	flag.IntVar(&c.ServerDBConns, "server-db-conns", 32, "connection pool size given to the server")
 	flag.Parse()
 
-	if c.NoFaults {
+	if c.NoFaults || c.LoadOnly {
+		c.NoFaults = true
 		c.Overdraft, c.Duplicate, c.Reuse, c.DropRequest, c.DropResponse = 0, 0, 0, 0, 0
 		c.KillEvery, c.DBKillEvery, c.DBCutEvery, c.DBSlowEvery = 0, 0, 0, 0
 	}
@@ -346,6 +349,9 @@ func run(cfg config) (report, error) {
 		return report{}, err
 	}
 	seedSeconds := time.Since(seedStart).Seconds()
+	if cfg.LoadOnly {
+		return report{Verdict: verdictPass, Passed: true}, nil
+	}
 
 	var transport http.RoundTripper = &http.Transport{
 		MaxIdleConns:        cfg.Workers * 8,

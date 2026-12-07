@@ -163,6 +163,32 @@ platform, not measurements of one. Every payment credits the single fee
 account, which makes it a hot row by design: that is the realistic case the
 "hot accounts" limitation in DESIGN.md is about.
 
+### Taking the figures in the README
+
+`scripts/measure.sh` produces them, in three steps:
+
+```sh
+make db build
+scripts/measure.sh load       # 1,000,000 customers, 1,000 merchants, 10,000,000 past payments
+scripts/measure.sh nofaults   # 3 runs of 200,000 writes, no faults
+scripts/measure.sh faults     # 3 runs of 500,000 writes, every fault on
+```
+
+Two rules make the runs comparable; both come from measurements that went
+wrong (FINDINGS.md, sections 9 and 12).
+
+- **Same start.** The dataset is loaded once into a template database. Every
+  run works on a copy made with `CREATE DATABASE ... TEMPLATE`. Loading again
+  for each run would give each one different data, because the loader uses
+  random numbers.
+- **Same machine state.** A fixed short benchmark (`uniform` profile, 2,000
+  accounts, 200,000 transfers, no faults) runs before and after every run. If
+  the two differ by more than 5%, something else was using the machine: the
+  run is discarded and repeated. The benchmark itself varies by a few percent
+  on a machine that is in use, so after two discarded runs in a row the limit
+  becomes 8% for the rest of the session. `summary.tsv` lists every attempt,
+  including the discarded ones, and the limit each was judged by.
+
 ## Do the tests fail when the code is wrong?
 
 Three mutations were applied to check that the tests can fail:

@@ -422,8 +422,10 @@ morning, so the speed is back within 2%.
 - **The halving goes with the background priority, not with the game's CPU
   use.** With the game client open and the virtual machine at normal
   priority, config B ran at 5075, 4% below normal. The half-speed runs
-  coincide with priority 4. Guess, not verified: macOS Game Mode, which
-  lowers background processes while a game is full screen.
+  coincide with priority 4. Guess: macOS Game Mode, which lowers background
+  processes while a game is full screen. It fits what the user reports, a
+  full-screen match from 10:50 to 11:15, but Game Mode itself was not
+  switched on and off to test it.
 - **Not explained: the 8% drift of section 9**, which happened before the
   game was started. Other desktop programs used between 1.5 and 2.2 cores
   during the probes, and the nine runs without the game after the restart
@@ -435,7 +437,9 @@ in the same state for both sides. From here on every measurement is bracketed
 by a fixed short benchmark (config B: `uniform`, 2,000 accounts, no hot
 pair, 64 connections, 200,000 transfers, no faults, on its own scratch
 database). If the benchmark before and the one after differ by more than 5%,
-the measurement between them is discarded and repeated.
+the measurement between them is discarded and repeated. Because the
+benchmark alone spread over 5.9% above, two discarded runs in a row widen
+the limit to 8%, and the results state the spread that was seen.
 
 ## Open
 
