@@ -4,10 +4,8 @@ DB_CONTAINER   ?= ledger-db
 LEDGER_DB_PORT ?= 5432
 PG_URL         := postgres://postgres:postgres@localhost:$(LEDGER_DB_PORT)
 
-# The server's database, and the admin database in which each test creates
-# its own throwaway database.
-DATABASE_URL             ?= $(PG_URL)/ledger?sslmode=disable
-LEDGER_TEST_DATABASE_URL ?= $(PG_URL)/postgres?sslmode=disable
+# The server's database.
+DATABASE_URL ?= $(PG_URL)/ledger?sslmode=disable
 
 # The chaos targets run on a scratch database that is dropped and created
 # again before every run. Two reasons: a run can only be compared with another
@@ -46,8 +44,9 @@ build: ## Compile server, chaos and recon into bin/
 run: ## Run the server on :8080 (applies the schema on startup)
 	DATABASE_URL='$(DATABASE_URL)' go run ./cmd/server
 
+# The tests start their own PostgreSQL containers; `make db` is not needed.
 test: ## Unit and integration tests against real PostgreSQL, with -race
-	LEDGER_TEST_DATABASE_URL='$(LEDGER_TEST_DATABASE_URL)' go test -race -count=1 ./...
+	go test -race -count=1 ./...
 
 lint: ## gofmt check and go vet
 	@unformatted=$$(gofmt -l .); if [ -n "$$unformatted" ]; then \

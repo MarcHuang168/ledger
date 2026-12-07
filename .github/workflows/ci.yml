@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
+    # For the fault-injection run. The tests start PostgreSQL containers of
+    # their own.
     services:
       postgres:
         image: postgres:16

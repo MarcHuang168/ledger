@@ -7,8 +7,8 @@ different side.
 ## Running
 
 ```sh
-make db           # PostgreSQL in Docker
 make test         # everything in this document except the chaos harness
+make db           # PostgreSQL in Docker, for the chaos targets below
 make chaos-smoke  # short fault-injection run
 make chaos        # long fault-injection run (TRANSFERS=1000000)
 make bench        # no faults: throughput and latency
@@ -20,11 +20,15 @@ of fault about once a second instead of every 5 to 13 s, because the whole
 run lasts only about ten seconds. CI runs `make lint`, `make test` and
 `make chaos-smoke` on every push.
 
-Tests need a real PostgreSQL and take its address from
-`LEDGER_TEST_DATABASE_URL` (the Makefile sets it). There are no mocks: row
-locks, constraints, triggers and isolation levels are the things being tested.
-Each test creates its own database and drops it afterwards, because
-append-only tables cannot be cleaned between tests.
+Tests need a real PostgreSQL and start it themselves, in Docker, with
+testcontainers-go: one container per package, started by the first test that
+needs a database and removed when the package's tests are done. Only Docker
+has to be running. To use a PostgreSQL that is already running instead, set
+`LEDGER_TEST_DATABASE_URL`. Without either the tests fail rather than skip.
+
+There are no mocks: row locks, constraints, triggers and isolation levels are
+the things being tested. Each test creates its own database and drops it
+afterwards, because append-only tables cannot be cleaned between tests.
 
 ## Layers
 

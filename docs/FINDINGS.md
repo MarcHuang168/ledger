@@ -340,6 +340,40 @@ four runs each per condition, no faults, same harness binary.
 - The datasets `m1` and `m16` each grew by 8 runs of 60,000 writes during
   this test.
 
+## 11. Tests start their own PostgreSQL (testcontainers-go)
+
+`internal/testdb` no longer needs a server that is already running. Each
+package's tests start one PostgreSQL 16 container (testcontainers-go v0.45.0)
+on first use and remove it at the end; `LEDGER_TEST_DATABASE_URL` still
+points them at an existing server instead.
+
+| `go test -race -count=1 ./...`, 3 runs each, same session | Wall time |
+|---|---|
+| Existing server | 16 / 16 / 15 s |
+| One container per package (five containers) | 16 / 17 / 18 s |
+
+- Starting five containers costs one to two seconds in total, because the
+  packages start them in parallel.
+- Guess: testcontainers finds Docker the way the `docker` command does.
+  Wrong: v0.45.0 looks at `DOCKER_HOST` and `/var/run/docker.sock`, not at
+  the command line's current context, and this machine runs Docker through
+  Colima, which is selected by context. `testdb` asks `docker context
+  inspect` for the endpoint when neither of the other two is there. With
+  that, the tests run here with no environment variables set.
+- The testcontainers PostgreSQL module starts the server with `fsync=off`.
+  That is acceptable for these tests, which never stop PostgreSQL, and it is
+  one more reason the chaos harness, not the test suite, is where durability
+  is exercised: `make chaos` uses the `ledger-db` container, with `fsync` on.
+- Checked: with no Docker reachable the tests fail with a message instead of
+  being skipped; a test binary killed with `SIGKILL` leaves no container
+  behind (the reaper removed it within 10 s); a test that needs no database
+  starts no container.
+- Not yet verified: the same on a GitHub Actions runner.
+- Seen on the way, not explained: the `internal/ledger` tests took 7 to 9 s
+  in the morning and 14 to 17 s in the afternoon, with the old and the new
+  `testdb` alike, on an otherwise idle machine. The slowdown began around the
+  time of the two slow runs in section 10.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular
@@ -351,3 +385,7 @@ four runs each per condition, no faults, same harness binary.
 - Why two `marketplace` runs with one fee account in a row were half as fast
   as the rest, for both variants (section 10), and whether dead versions of
   the hot row are involved.
+- Whether the drift comes from the virtual machine Docker runs in. A lead,
+  not verified: its process runs at scheduling priority 4, which macOS uses
+  for background work, while ordinary processes run at 31. This has to be
+  settled before the final figures are taken.

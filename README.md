@@ -165,7 +165,7 @@ internal/idem/     idempotency keys
 internal/recon/    invariant checks recomputed from the tables
 internal/api/      HTTP handlers
 internal/store/    connection pool, migrations, transaction helper
-internal/testdb/   a fresh PostgreSQL database for each test
+internal/testdb/   PostgreSQL in Docker for the tests, a fresh database for each test
 migrations/        SQL schema (embedded in the binary)
 docs/              DESIGN.md, TESTING.md, FINDINGS.md
 Makefile           the targets used in this README (`make help` lists them)
@@ -174,7 +174,9 @@ Makefile           the targets used in this README (`make help` lists them)
 
 The server has one dependency: `pgx`, the PostgreSQL driver and connection
 pool, used through its native interface. The chaos harness also uses
-Toxiproxy, compiled into the harness binary; nothing has to be installed.
+Toxiproxy, compiled into the harness binary, and the tests use
+testcontainers-go to start PostgreSQL; nothing has to be installed besides Go
+and Docker.
 
 ## Design notes
 
