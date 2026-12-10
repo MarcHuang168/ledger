@@ -57,8 +57,10 @@ type Response struct {
 // Store executes operations under idempotency keys.
 type Store struct {
 	DB *pgxpool.Pool
-	// TTL is how long a key is remembered. After that the same key is treated
-	// as new, so it must be longer than any client's retry window.
+	// TTL is how long a key is remembered at least: it sets the key's expiry
+	// time. Execute does not look at that time; the key is replayed until
+	// Purge has deleted it, and only then treated as new. TTL must be longer
+	// than any client's retry window.
 	TTL time.Duration
 	// LockTimeout bounds how long a request waits for a row lock: for a
 	// duplicate of itself to finish, or for a busy account.

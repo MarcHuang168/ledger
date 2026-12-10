@@ -39,29 +39,37 @@ type Server struct {
 	Log  *slog.Logger
 	// RequestTimeout bounds each request, including its database work.
 	RequestTimeout time.Duration
+	// ReconTimeout bounds GET /admin/reconciliation instead. That request
+	// reads every entry, so its duration grows with the ledger: 31 s at 52
+	// million entries, where everything else takes milliseconds.
+	ReconTimeout time.Duration
 }
 
 // Handler returns the routed HTTP handler.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /healthz", s.handleHealth)
-	mux.HandleFunc("POST /accounts", s.handleCreateAccount)
-	mux.HandleFunc("GET /accounts/{id}", s.handleGetAccount)
-	mux.HandleFunc("GET /accounts/{id}/balance", s.handleGetBalance)
-	mux.HandleFunc("GET /accounts/{id}/entries", s.handleListEntries)
-	mux.HandleFunc("POST /transfers", s.handleTransfer)
-	mux.HandleFunc("POST /transactions", s.handlePostTransaction)
-	mux.HandleFunc("GET /transactions/{id}", s.handleGetTransaction)
-	mux.HandleFunc("POST /transactions/{id}/reverse", s.handleReverse)
-	mux.HandleFunc("GET /admin/reconciliation", s.handleReconciliation)
-	return s.withTimeout(s.withRecover(mux))
+	handle := func(pattern string, timeout time.Duration, handler http.HandlerFunc) {
+		mux.Handle(pattern, withLimits(timeout, handler))
+	}
+	handle("GET /healthz", s.RequestTimeout, s.handleHealth)
+	handle("POST /accounts", s.RequestTimeout, s.handleCreateAccount)
+	handle("GET /accounts/{id}", s.RequestTimeout, s.handleGetAccount)
+	handle("GET /accounts/{id}/balance", s.RequestTimeout, s.handleGetBalance)
+	handle("GET /accounts/{id}/entries", s.RequestTimeout, s.handleListEntries)
+	handle("POST /transfers", s.RequestTimeout, s.handleTransfer)
+	handle("POST /transactions", s.RequestTimeout, s.handlePostTransaction)
+	handle("GET /transactions/{id}", s.RequestTimeout, s.handleGetTransaction)
+	handle("POST /transactions/{id}/reverse", s.RequestTimeout, s.handleReverse)
+	handle("GET /admin/reconciliation", s.ReconTimeout, s.handleReconciliation)
+	return s.withRecover(mux)
 }
 
 // --- middleware --------------------------------------------------------------
 
-func (s *Server) withTimeout(next http.Handler) http.Handler {
+// withLimits bounds the time a request may take and the size of its body.
+func withLimits(timeout time.Duration, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		ctx, cancel := context.WithTimeout(r.Context(), s.RequestTimeout)
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -468,6 +476,12 @@ func databaseUnavailable(err error) bool {
 // fail writes the response for an error that is not a stored business
 // refusal. 409 and 503 tell the client to retry with the same key; 500 is
 // logged because it means a bug or an infrastructure failure.
+//
+// Text that PostgreSQL cannot store (a NUL byte, invalid UTF-8) is caught
+// here, by the database's own answer, and not by checking each field before
+// it is used: the text can arrive in a body field, in the path or in the
+// Idempotency-Key, and a check per field is a check that the next field
+// forgets.
 func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	var refusal *ledger.Error
 	switch {
@@ -478,6 +492,9 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, idem.ErrKeyInUse):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusConflict, "idempotency_key_in_use", err.Error())
+	case store.SQLState(err) == store.StateInvalidText:
+		writeError(w, http.StatusBadRequest, "invalid_request",
+			"text must be valid UTF-8 and must not contain a NUL byte")
 	case store.SQLState(err) == store.StateLockNotAvailable:
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusServiceUnavailable, "lock_timeout", "the accounts are busy, retry with the same Idempotency-Key")

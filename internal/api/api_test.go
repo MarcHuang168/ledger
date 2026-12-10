@@ -28,12 +28,18 @@ type client struct {
 
 func newClient(t *testing.T) *client {
 	t.Helper()
+	return newClientWithTimeouts(t, 10*time.Second, 10*time.Second)
+}
+
+func newClientWithTimeouts(t *testing.T, request, reconciliation time.Duration) *client {
+	t.Helper()
 	db := testdb.New(t)
 	server := &api.Server{
 		DB:             db,
 		Idem:           &idem.Store{DB: db, TTL: time.Hour, LockTimeout: 3 * time.Second},
 		Log:            slog.New(slog.NewTextHandler(testLog{t}, nil)),
-		RequestTimeout: 10 * time.Second,
+		RequestTimeout: request,
+		ReconTimeout:   reconciliation,
 	}
 	ts := httptest.NewServer(server.Handler())
 	t.Cleanup(ts.Close)
@@ -420,5 +426,102 @@ func TestHealthAndReconciliationEndpoints(t *testing.T) {
 	}
 	if !report.OK || report.Transactions != 1 {
 		t.Errorf("report = %+v, want OK with 1 transaction", report)
+	}
+}
+
+// PostgreSQL cannot store a NUL byte or invalid UTF-8 in a text column and
+// says so with SQLSTATE 22021. That is the client's mistake, wherever the
+// text arrived: in the body, in the path or in the Idempotency-Key.
+func TestTextPostgresCannotStoreIsRefused(t *testing.T) {
+	c := newClient(t)
+	world, alice := c.createAccount(true), c.createAccount(false)
+
+	// rawKey sends an Idempotency-Key that is not valid UTF-8.
+	rawKey := func(path, key, body string) response {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, c.base+path, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header["Idempotency-Key"] = []string{key}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		data, _ := io.ReadAll(resp.Body)
+		return response{status: resp.StatusCode, body: data}
+	}
+
+	withDescription := func(description string) string {
+		return fmt.Sprintf(`{"from_account_id":%q,"to_account_id":%q,"amount":5,"currency":"USD","description":%s}`,
+			world, alice, description)
+	}
+	cases := []struct {
+		name string
+		send func() response
+	}{
+		{"NUL in an account name, no key", func() response {
+			return c.post("/accounts", "", `{"currency":"USD","name":"a\u0000b"}`)
+		}},
+		{"NUL in an account name, with key", func() response {
+			return c.post("/accounts", "nul-1", `{"currency":"USD","name":"a\u0000b"}`)
+		}},
+		{"NUL in a transfer description", func() response {
+			return c.post("/transfers", "nul-2", withDescription(`"a\u0000b"`))
+		}},
+		{"NUL in an account id in the body", func() response {
+			return c.post("/transfers", "nul-3", `{"from_account_id":"acc_\u0000","to_account_id":"acc_x","amount":5,"currency":"USD"}`)
+		}},
+		{"NUL in a transaction description", func() response {
+			return c.post("/transactions", "nul-4", fmt.Sprintf(
+				`{"description":"\u0000","entries":[{"account_id":%q,"amount":-5},{"account_id":%q,"amount":5}]}`, world, alice))
+		}},
+		{"NUL in a reversal description", func() response {
+			txn := c.post("/transfers", "nul-5", transferBody(world, alice, 5))
+			var created ledger.Transaction
+			json.Unmarshal(txn.body, &created)
+			return c.post("/transactions/"+created.ID+"/reverse", "nul-6", `{"description":"\u0000"}`)
+		}},
+		{"NUL in the path: account", func() response { return c.get("/accounts/%00") }},
+		{"NUL in the path: balance", func() response { return c.get("/accounts/acc_%00/balance") }},
+		{"NUL in the path: entries", func() response { return c.get("/accounts/%00/entries") }},
+		{"NUL in the path: transaction", func() response { return c.get("/transactions/%00") }},
+		{"NUL in the path: reversal", func() response { return c.post("/transactions/%00/reverse", "nul-7", "") }},
+		{"invalid UTF-8 in the path: account", func() response { return c.get("/accounts/%ff") }},
+		{"invalid UTF-8 in the path: transaction", func() response { return c.get("/transactions/%ff") }},
+		{"invalid UTF-8 in the path: reversal", func() response { return c.post("/transactions/%ff/reverse", "nul-8", "") }},
+		{"invalid UTF-8 in the Idempotency-Key", func() response {
+			return rawKey("/transfers", "key-\xff", transferBody(world, alice, 5))
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := tc.send()
+			if r.status != http.StatusBadRequest || r.errorCode() != "invalid_request" {
+				t.Errorf("got %d %s, want 400 invalid_request", r.status, r.body)
+			}
+		})
+	}
+
+	// None of it may have moved money: only the transfer the reversal case
+	// made on purpose.
+	if got := c.balance(alice); got != 5 {
+		t.Errorf("alice has %d, want 5", got)
+	}
+}
+
+// Reconciliation reads the whole ledger, so its duration grows with it and
+// soon exceeds the time allowed for an ordinary request. It has a limit of
+// its own.
+func TestReconciliationHasItsOwnTimeout(t *testing.T) {
+	// An ordinary request gets no time at all; reconciliation gets plenty.
+	c := newClientWithTimeouts(t, time.Nanosecond, 10*time.Second)
+
+	if r := c.get("/accounts/acc_missing"); r.status != http.StatusServiceUnavailable || r.errorCode() != "timeout" {
+		t.Fatalf("ordinary request: got %d %s, want 503 timeout", r.status, r.body)
+	}
+	if r := c.get("/admin/reconciliation"); r.status != http.StatusOK {
+		t.Errorf("reconciliation: got %d %s, want 200", r.status, r.body)
 	}
 }

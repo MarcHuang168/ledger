@@ -32,6 +32,7 @@ const (
 	StateLockNotAvailable     = "55P03" // lock_timeout expired
 	StateUniqueViolation      = "23505"
 	StateCheckViolation       = "23514"
+	StateInvalidText          = "22021" // a text value with a NUL byte or invalid UTF-8
 	StateAppendOnly           = "LG001" // raised by ledger_forbid_mutation()
 	StateUnbalanced           = "LG002" // raised by ledger_check_balanced()
 )
@@ -191,7 +192,9 @@ func InTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) err
 	var err error
 	for attempt := 1; attempt <= maxTxAttempts; attempt++ {
 		err = runTx(ctx, pool, fn)
-		if err == nil || !IsRetryable(err) {
+		// The pause below is for the attempt that follows it; after the last
+		// attempt there is none.
+		if err == nil || !IsRetryable(err) || attempt == maxTxAttempts {
 			return err
 		}
 		backoff := time.Duration(attempt) * (5*time.Millisecond + rand.N(10*time.Millisecond))
@@ -209,10 +212,13 @@ func runTx(ctx context.Context, pool *pgxpool.Pool, fn func(tx pgx.Tx) error) er
 	if err != nil {
 		return err
 	}
+	// Deferred so that it also runs when fn panics: the connection goes back
+	// to the pool only when the transaction ends. After a successful commit
+	// this is a no-op. It ignores the request's cancellation, so a cancelled
+	// request still returns its connection clean.
+	defer tx.Rollback(context.WithoutCancel(ctx))
+
 	if err := fn(tx); err != nil {
-		// Roll back even if the request's context was cancelled, so the
-		// connection goes back to the pool clean.
-		tx.Rollback(context.WithoutCancel(ctx))
 		return err
 	}
 	return tx.Commit(ctx)

@@ -19,7 +19,7 @@ func (e *pgError) SQLState() string { return e.state }
 
 // Errors that mean "the database cannot take this right now" must tell the
 // client to retry (503), not report an internal error (500).
-func TestFailMapsDatabaseOutagesTo503(t *testing.T) {
+func TestFailMapsDatabaseErrors(t *testing.T) {
 	s := &Server{Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
 	cases := []struct {
 		name string
@@ -33,6 +33,7 @@ func TestFailMapsDatabaseOutagesTo503(t *testing.T) {
 		{"lock timeout", &pgError{"55P03"}, http.StatusServiceUnavailable},
 		{"connection broke without an answer", fmt.Errorf("commit: %w", io.ErrUnexpectedEOF), http.StatusServiceUnavailable},
 		{"request ran out of time", fmt.Errorf("query: %w", context.DeadlineExceeded), http.StatusServiceUnavailable},
+		{"text PostgreSQL cannot store is the client's mistake", &pgError{"22021"}, http.StatusBadRequest},
 		{"constraint violation is a bug", &pgError{"23505"}, http.StatusInternalServerError},
 		{"unknown error is a bug", errors.New("boom"), http.StatusInternalServerError},
 	}

@@ -158,3 +158,59 @@ func TestSQLState(t *testing.T) {
 		t.Errorf("SQLState(duplicate key) = %q, want %q", got, store.StateUniqueViolation)
 	}
 }
+
+// A panic inside the transaction function must not leak the connection: with
+// a pool of a few connections, a few such requests would stop the service.
+func TestInTxReturnsTheConnectionWhenFnPanics(t *testing.T) {
+	db := testdb.New(t)
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the panic did not reach the caller")
+			}
+		}()
+		store.InTx(ctx, db, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `CREATE TABLE left_behind (id INT)`); err != nil {
+				t.Fatal(err)
+			}
+			panic("boom")
+		})
+	}()
+
+	if n := db.Stat().AcquiredConns(); n != 0 {
+		t.Errorf("%d connections still checked out after the panic, want 0", n)
+	}
+	var exists bool
+	if err := db.QueryRow(ctx, `SELECT to_regclass('left_behind') IS NOT NULL`).Scan(&exists); err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Error("the transaction of the panicking function was committed")
+	}
+}
+
+// After the last attempt there is nothing left to wait for. The pause used to
+// be taken all the same, which showed in more than the wasted time: a request
+// cancelled during it lost the database's error and reported the cancellation.
+func TestInTxDoesNotPauseAfterTheLastAttempt(t *testing.T) {
+	db := testdb.New(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	attempts := 0
+	err := store.InTx(ctx, db, func(tx pgx.Tx) error {
+		attempts++
+		if attempts == 3 {
+			cancel()
+		}
+		return &pgError{store.StateDeadlockDetected}
+	})
+
+	if attempts != 3 {
+		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+	if store.SQLState(err) != store.StateDeadlockDetected {
+		t.Errorf("err = %v, want the deadlock error of the last attempt", err)
+	}
+}

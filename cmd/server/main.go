@@ -8,6 +8,7 @@
 //	IDEMPOTENCY_TTL  how long keys are kept      (default 24h)
 //	LOCK_TIMEOUT     max wait for a row lock     (default 3s)
 //	REQUEST_TIMEOUT  max time per request        (default 10s)
+//	RECON_TIMEOUT    max time for GET /admin/reconciliation (default 5m)
 //	RECON_INTERVAL   reconciliation period, 0 disables (default 5m)
 //	LOG_LEVEL        debug | info | warn | error (default info)
 package main
@@ -64,6 +65,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	reconTimeout, err := envDuration("RECON_TIMEOUT", "5m")
+	if err != nil {
+		return err
+	}
 	reconInterval, err := envDuration("RECON_INTERVAL", "5m")
 	if err != nil {
 		return err
@@ -83,7 +88,10 @@ func run() error {
 	}
 
 	idemStore := &idem.Store{DB: db, TTL: ttl, LockTimeout: lockTimeout}
-	apiServer := &api.Server{DB: db, Idem: idemStore, Log: log, RequestTimeout: requestTimeout}
+	apiServer := &api.Server{
+		DB: db, Idem: idemStore, Log: log,
+		RequestTimeout: requestTimeout, ReconTimeout: reconTimeout,
+	}
 
 	go every(ctx, time.Hour, func() {
 		purged, err := idemStore.Purge(ctx)
@@ -112,7 +120,11 @@ func run() error {
 		Addr:              env("ADDR", ":8080"),
 		Handler:           apiServer.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       2 * time.Minute,
+		// For the whole request, body included: a client that sends its
+		// headers and then stalls must not hold a connection for ever. It
+		// does not limit how long a handler runs after the body is read.
+		ReadTimeout: 10 * time.Second,
+		IdleTimeout: 2 * time.Minute,
 	}
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- httpServer.ListenAndServe() }()
