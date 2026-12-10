@@ -69,7 +69,10 @@ body is refused; a refusal is stored and replayed even after it would succeed;
 an operation that errors leaves no key behind (the crash-before-commit case);
 50 concurrent duplicates run the operation once; a duplicate gives up after
 the lock timeout; expired keys are purged. The API tests repeat the important
-cases over real HTTP.
+cases over real HTTP. They also send text PostgreSQL cannot store (a NUL byte,
+invalid UTF-8) in the body, the path and the key, which must be refused with
+400 and not reported as an internal error, and check that reconciliation is
+not cut off by the time limit for ordinary requests.
 
 ### 6. Reconciliation — `internal/recon/recon_test.go`
 
@@ -116,6 +119,8 @@ passes only if:
 - no transfer description appears on two transactions (duplicates = 0),
 - every acknowledged transfer exists (lost = 0),
 - duplicates of a request all received the same response,
+- the server never answered 500, to a write or to a read: an outage it can
+  name is a 503, so a 500 is a bug even if the retry then succeeded,
 - reconciliation is clean.
 
 Duplicates are found by a unique marker in each transaction's description, not
@@ -138,6 +143,15 @@ faults more frequent (`-kill-every`, `-db-kill-every`, `-db-cut-every`,
 With `-no-faults` there is no proxy at all: the load generator talks to the
 server and the server to PostgreSQL directly, so the benchmark measures the
 service and not Toxiproxy.
+
+**What the report measures.** Throughput is given twice: operations resolved
+per second (every operation that got its definitive answer, the refused
+overdraft probes included) and committed per second (only those that moved
+money). The latency of a write is given twice as well. *End to end* runs from
+the first attempt to the definitive answer, with the failed attempts and the
+pauses before each retry in it: what a client waits. *Last attempt* is the
+answering attempt alone: how fast the server is when it does answer. Without
+faults the two are the same.
 
 The fault injectors have tests of their own (`cmd/chaos/faults_test.go`): a
 lost request must never reach a counting backend, a lost response must come

@@ -644,17 +644,22 @@ type report struct {
 		Before      sizes   `json:"before_run"`
 	} `json:"dataset"`
 	Workload struct {
-		Operations       int              `json:"operations"`
-		Succeeded        int64            `json:"succeeded"`
-		Refused          int64            `json:"refused_insufficient_funds"`
-		ByKind           map[string]int64 `json:"succeeded_by_kind"`
-		HTTPAttempts     int64            `json:"http_attempts"`
-		ElapsedSeconds   float64          `json:"elapsed_seconds"`
-		PerSecond        float64          `json:"operations_per_second"`
-		LatencyP50Millis float64          `json:"latency_p50_ms"`
-		LatencyP95Millis float64          `json:"latency_p95_ms"`
-		LatencyP99Millis float64          `json:"latency_p99_ms"`
-		LatencyMaxMillis float64          `json:"latency_max_ms"`
+		Operations     int              `json:"operations"`
+		Succeeded      int64            `json:"succeeded"`
+		Refused        int64            `json:"refused_insufficient_funds"`
+		ByKind         map[string]int64 `json:"succeeded_by_kind"`
+		HTTPAttempts   int64            `json:"http_attempts"`
+		ElapsedSeconds float64          `json:"elapsed_seconds"`
+		// PerSecond counts every operation that got its definitive answer,
+		// refusals included. CommittedPerSecond counts only those that moved
+		// money, which is the throughput of the ledger.
+		PerSecond          float64 `json:"operations_per_second"`
+		CommittedPerSecond float64 `json:"committed_per_second"`
+		// EndToEnd is what a client waits for an operation, retries and the
+		// pauses between them included. Attempt is the answering attempt alone
+		// (see answer in workload.go).
+		EndToEnd latencySummary `json:"end_to_end_latency_ms"`
+		Attempt  latencySummary `json:"answering_attempt_latency_ms"`
 	} `json:"workload"`
 	Reads struct {
 		Succeeded        int64   `json:"succeeded"`
@@ -686,6 +691,7 @@ type report struct {
 		MismatchedDuplicateReplies int64    `json:"mismatched_duplicate_replies"`
 		KeyReuseAccepted           int64    `json:"key_reuse_accepted"`
 		UnexpectedAnswers          int64    `json:"unexpected_answers"`
+		InternalErrors             int64    `json:"internal_errors"` // 500 answers, to writes and reads
 		UnresolvedOperations       int64    `json:"unresolved_operations"`
 		Details                    []string `json:"details"`
 	} `json:"violations"`
@@ -722,11 +728,9 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 	r.Workload.HTTPAttempts = w.attempts.Load()
 	r.Workload.ElapsedSeconds = round(elapsed.Seconds(), 3)
 	r.Workload.PerSecond = round(float64(r.Workload.Succeeded+r.Workload.Refused)/elapsed.Seconds(), 1)
-	sort.Slice(w.latencies, func(i, j int) bool { return w.latencies[i] < w.latencies[j] })
-	r.Workload.LatencyP50Millis = percentile(w.latencies, 0.50)
-	r.Workload.LatencyP95Millis = percentile(w.latencies, 0.95)
-	r.Workload.LatencyP99Millis = percentile(w.latencies, 0.99)
-	r.Workload.LatencyMaxMillis = percentile(w.latencies, 1)
+	r.Workload.CommittedPerSecond = round(float64(r.Workload.Succeeded)/elapsed.Seconds(), 1)
+	r.Workload.EndToEnd = summarize(w.endToEnd)
+	r.Workload.Attempt = summarize(w.latencies)
 
 	r.Reads.Succeeded = w.reads.Load()
 	r.Reads.Failed = w.readErrors.Load()
@@ -754,6 +758,7 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 	r.Violations.MismatchedDuplicateReplies = w.mismatchedReplies.Load()
 	r.Violations.KeyReuseAccepted = w.reuseAccepted.Load()
 	r.Violations.UnexpectedAnswers = w.unexpected.Load()
+	r.Violations.InternalErrors = w.internalErrors.Load()
 	r.Violations.UnresolvedOperations = w.unresolved.Load()
 	r.Violations.Details = w.problems
 	if r.Violations.Details == nil {
@@ -762,16 +767,7 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 
 	r.InvalidBecause = invalidReasons(cfg, faults)
 
-	correct := v.Reconciliation.OK &&
-		v.AccountsChecked == w.data.size() &&
-		v.BalanceDrift == 0 &&
-		v.Duplicates == 0 &&
-		v.Lost == 0 &&
-		v.NetBalance == 0 &&
-		r.Violations.MismatchedDuplicateReplies == 0 &&
-		r.Violations.KeyReuseAccepted == 0 &&
-		r.Violations.UnexpectedAnswers == 0 &&
-		r.Violations.UnresolvedOperations == 0
+	correct := r.correct(w.data.size())
 	// A wrong ledger outranks an invalid run: it is the more important news.
 	switch {
 	case !correct:
@@ -785,6 +781,24 @@ func buildReport(ctx context.Context, db *pgxpool.Pool, cfg config, runID string
 	return r
 }
 
+// correct reports whether the ledger and the server's answers were right:
+// every check of the verification passed and no violation was counted.
+// accounts is how many accounts the dataset has.
+func (r report) correct(accounts int) bool {
+	v := r.Verification
+	return v.Reconciliation.OK &&
+		v.AccountsChecked == accounts &&
+		v.BalanceDrift == 0 &&
+		v.Duplicates == 0 &&
+		v.Lost == 0 &&
+		v.NetBalance == 0 &&
+		r.Violations.MismatchedDuplicateReplies == 0 &&
+		r.Violations.KeyReuseAccepted == 0 &&
+		r.Violations.UnexpectedAnswers == 0 &&
+		r.Violations.InternalErrors == 0 &&
+		r.Violations.UnresolvedOperations == 0
+}
+
 func printSummary(r report, path string) {
 	fmt.Printf(`
 ==================== chaos run %s: %s ====================
@@ -793,8 +807,9 @@ dataset %q (%s profile)
 workload
   operations resolved       %d  (%d succeeded, %d refused for insufficient funds)
   succeeded by kind         %s
-  elapsed                   %.1fs  (%.0f operations/s)
-  latency                   p50 %.1fms  p95 %.1fms  p99 %.1fms  max %.1fms
+  elapsed                   %.1fs  (%.0f operations/s, %.0f committed/s)
+  latency, end to end       p50 %.1fms  p95 %.1fms  p99 %.1fms  max %.1fms
+  latency, last attempt     p50 %.1fms  p95 %.1fms  p99 %.1fms  max %.1fms
   reads                     %d  (%.0f/s, p50 %.1fms  p99 %.1fms, %d failed)
 faults injected             %d
   server SIGKILLs           %d
@@ -813,6 +828,7 @@ verification
   net balance               %d
   idempotency violations    %d
   unexpected / unresolved   %d / %d
+  internal errors (500)     %d
 report: %s
 `,
 		r.RunID, r.Verdict,
@@ -820,8 +836,9 @@ report: %s
 		r.Dataset.Before.Accounts, r.Dataset.Before.Transactions, r.Dataset.Before.Entries,
 		r.Workload.Succeeded+r.Workload.Refused, r.Workload.Succeeded, r.Workload.Refused,
 		kindSummary(r.Workload.ByKind),
-		r.Workload.ElapsedSeconds, r.Workload.PerSecond,
-		r.Workload.LatencyP50Millis, r.Workload.LatencyP95Millis, r.Workload.LatencyP99Millis, r.Workload.LatencyMaxMillis,
+		r.Workload.ElapsedSeconds, r.Workload.PerSecond, r.Workload.CommittedPerSecond,
+		r.Workload.EndToEnd.P50, r.Workload.EndToEnd.P95, r.Workload.EndToEnd.P99, r.Workload.EndToEnd.Max,
+		r.Workload.Attempt.P50, r.Workload.Attempt.P95, r.Workload.Attempt.P99, r.Workload.Attempt.Max,
 		r.Reads.Succeeded, r.Reads.PerSecond, r.Reads.LatencyP50Millis, r.Reads.LatencyP99Millis, r.Reads.Failed,
 		r.Faults.TotalInjected,
 		r.Faults.ServerKills, r.Faults.DBConnectionsTerminated, r.Faults.DBLinkCuts, r.Faults.DBLinkSlowPeriods,
@@ -833,6 +850,7 @@ report: %s
 		r.Verification.Duplicates, r.Verification.Lost, r.Verification.NetBalance,
 		r.Violations.MismatchedDuplicateReplies+r.Violations.KeyReuseAccepted,
 		r.Violations.UnexpectedAnswers, r.Violations.UnresolvedOperations,
+		r.Violations.InternalErrors,
 		path)
 	for _, d := range r.Violations.Details {
 		fmt.Println("  violation:", d)
@@ -921,6 +939,25 @@ func toxiproxyVersion() string {
 		}
 	}
 	return "unknown"
+}
+
+// latencySummary is the distribution of one kind of latency, in milliseconds.
+type latencySummary struct {
+	P50 float64 `json:"p50"`
+	P95 float64 `json:"p95"`
+	P99 float64 `json:"p99"`
+	Max float64 `json:"max"`
+}
+
+// summarize sorts the durations in place.
+func summarize(durations []time.Duration) latencySummary {
+	sort.Slice(durations, func(i, j int) bool { return durations[i] < durations[j] })
+	return latencySummary{
+		P50: percentile(durations, 0.50),
+		P95: percentile(durations, 0.95),
+		P99: percentile(durations, 0.99),
+		Max: percentile(durations, 1),
+	}
 }
 
 // percentile returns the p-th percentile (0..1) of sorted durations, in ms.

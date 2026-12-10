@@ -39,7 +39,13 @@ type answer struct {
 	code     string // error.code for refusals, "" on success
 	body     []byte
 	attempts int
-	latency  time.Duration // of the attempt that produced the answer
+	// latency is the time the answering attempt took: how fast the server is
+	// when it does answer. endToEnd is what the client waited for the
+	// operation: from the first attempt until the answer, with every failed
+	// attempt and every pause before a retry in between. Without faults the
+	// two are the same.
+	latency  time.Duration
+	endToEnd time.Duration
 }
 
 type workload struct {
@@ -75,9 +81,15 @@ type workload struct {
 	reuseAccepted     atomic.Int64 // a reused key with a different body was not refused
 	unexpected        atomic.Int64 // answers the workload cannot explain
 	unresolved        atomic.Int64 // operations that never got a definitive answer
+	// internalErrors counts 500 answers. The server reserves 500 for its own
+	// bugs; an outage it can name is a 503. The client retries a 500 like any
+	// other failure, so without this count a bug that only shows under load
+	// would disappear into the retries.
+	internalErrors atomic.Int64
 
 	mu            sync.Mutex
-	latencies     []time.Duration
+	latencies     []time.Duration // of the answering attempt, per operation
+	endToEnd      []time.Duration // from the first attempt to the answer, per operation
 	readLatencies []time.Duration
 	problems      []string // first few violation descriptions, for the report
 }
@@ -93,6 +105,7 @@ func (w *workload) note(format string, args ...any) {
 // run starts the workers and blocks until every operation is resolved.
 func (w *workload) run() {
 	w.latencies = make([]time.Duration, 0, w.cfg.Transfers)
+	w.endToEnd = make([]time.Duration, 0, w.cfg.Transfers)
 	var wg sync.WaitGroup
 	for i := 0; i < w.cfg.Workers; i++ {
 		wg.Add(1)
@@ -101,14 +114,16 @@ func (w *workload) run() {
 			rng := rand.New(rand.NewPCG(w.cfg.Seed, uint64(worker)))
 			state := &workerState{}
 			writes := make([]time.Duration, 0, 1024)
+			waits := make([]time.Duration, 0, 1024)
 			var reads []time.Duration
 			for {
 				index := w.next.Add(1) - 1
 				if index >= int64(w.cfg.Transfers) {
 					break
 				}
-				if latency, ok := w.execute(rng, state, index); ok {
-					writes = append(writes, latency)
+				if ans, ok := w.execute(rng, state, index); ok {
+					writes = append(writes, ans.latency)
+					waits = append(waits, ans.endToEnd)
 				}
 				for i := 0; i < w.cfg.ReadsPerWrite; i++ {
 					if latency, ok := w.read(rng); ok {
@@ -118,6 +133,7 @@ func (w *workload) run() {
 			}
 			w.mu.Lock()
 			w.latencies = append(w.latencies, writes...)
+			w.endToEnd = append(w.endToEnd, waits...)
 			w.readLatencies = append(w.readLatencies, reads...)
 			w.mu.Unlock()
 		}(i)
@@ -125,9 +141,8 @@ func (w *workload) run() {
 	wg.Wait()
 }
 
-// execute performs one logical operation and returns the latency of its
-// definitive answer.
-func (w *workload) execute(rng *rand.Rand, state *workerState, index int64) (time.Duration, bool) {
+// execute performs one logical operation and returns its definitive answer.
+func (w *workload) execute(rng *rand.Rand, state *workerState, index int64) (answer, bool) {
 	key := fmt.Sprintf("chaos-%s-t-%d", w.runID, index)
 	op := w.generate(rng, state, key)
 
@@ -141,7 +156,7 @@ func (w *workload) execute(rng *rand.Rand, state *workerState, index int64) (tim
 	if err != nil {
 		w.unresolved.Add(1)
 		w.note("%s: %v", key, err)
-		return 0, false
+		return answer{}, false
 	}
 
 	switch {
@@ -166,7 +181,7 @@ func (w *workload) execute(rng *rand.Rand, state *workerState, index int64) (tim
 	default:
 		w.unexpected.Add(1)
 		w.note("%s: unexpected answer %d %s", key, ans.status, clip(ans.body))
-		return 0, false
+		return answer{}, false
 	}
 
 	// Occasionally reuse the key for a different request. The server must
@@ -182,13 +197,14 @@ func (w *workload) execute(rng *rand.Rand, state *workerState, index int64) (tim
 			w.note("reuse probe %s: got %d %s, want 422 idempotency_key_reuse", key, probe.status, clip(probe.body))
 		}
 	}
-	return ans.latency, true
+	return ans, true
 }
 
 // read sends one read request the way an app would between payments: mostly
-// balance checks, sometimes a page of the statement. Reads are not retried
-// and do not affect the verdict; they are there to put realistic load on the
-// same tables the writes use.
+// balance checks, sometimes a page of the statement. Reads are not retried,
+// and a read that fails because the server was down does not affect the
+// verdict; they are there to put realistic load on the same tables the writes
+// use. A read answered with 500 does count against the run, like a write.
 func (w *workload) read(rng *rand.Rand) (time.Duration, bool) {
 	var account int
 	if rng.Float64() < 0.7 {
@@ -213,9 +229,13 @@ func (w *workload) read(rng *rand.Rand) (time.Duration, bool) {
 		w.readErrors.Add(1)
 		return 0, false
 	}
-	_, err = io.Copy(io.Discard, resp.Body)
+	respBody, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if err != nil || resp.StatusCode != http.StatusOK {
+		if err == nil && resp.StatusCode == http.StatusInternalServerError {
+			w.internalErrors.Add(1)
+			w.note("GET %s: 500 %s", path, clip(respBody))
+		}
 		w.readErrors.Add(1)
 		return 0, false
 	}
@@ -256,7 +276,8 @@ func (w *workload) sendDuplicates(path, key string, body []byte, copies int) (an
 
 // send posts one request and retries until the answer is definitive.
 func (w *workload) send(path, key string, body []byte) (answer, error) {
-	deadline := time.Now().Add(opDeadline)
+	begin := time.Now()
+	deadline := begin.Add(opDeadline)
 	backoff := 5 * time.Millisecond
 
 	for attempt := 1; ; attempt++ {
@@ -285,10 +306,17 @@ func (w *workload) send(path, key string, body []byte) (answer, error) {
 				status == http.StatusNotFound,
 				status == http.StatusUnprocessableEntity,
 				status == http.StatusConflict && code != "idempotency_key_in_use":
-				return answer{status: status, code: code, body: respBody, attempts: attempt, latency: latency}, nil
+				return answer{
+					status: status, code: code, body: respBody, attempts: attempt,
+					latency: latency, endToEnd: time.Since(begin),
+				}, nil
 			default:
 				// 409 key in use, 503 busy or timed out, 500: try again.
 				w.retryableStatus.Add(1)
+				if status == http.StatusInternalServerError {
+					w.internalErrors.Add(1)
+					w.note("POST %s %s: 500 %s", path, key, clip(respBody))
+				}
 			}
 		}
 

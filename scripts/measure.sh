@@ -73,7 +73,7 @@ calibrate() {
 	sql -c "DROP DATABASE IF EXISTS $CALIB_DB WITH (FORCE)" -c "CREATE DATABASE $CALIB_DB"
 	bin/chaos -database-url "$(url $CALIB_DB)" -out "$OUT/calibration" -no-faults \
 		-accounts 2000 -hot-fraction 0 -server-db-conns 64 -transfers 200000 |
-		sed -n 's/.*(\([0-9]*\) operations\/s).*/\1/p'
+		sed -n 's/.*(\([0-9]*\) operations\/s.*/\1/p'
 }
 
 # measure LABEL FLAGS... runs the harness on a fresh copy of the dataset
@@ -102,7 +102,7 @@ measure() {
 		drift=$(awk -v a="$before" -v b="$after" 'BEGIN { d = (b - a) / a * 100; if (d < 0) d = -d; printf "%.1f", d }')
 		valid=$(awk -v d="$drift" -v t="$limit" 'BEGIN { print (d <= t) ? "valid" : "discarded" }')
 		verdict=$(sed -n 's/.*chaos run [0-9a-f]*: \([A-Z]*\) .*/\1/p' "$log")
-		rate=$(sed -n 's/^  elapsed .*(\([0-9]*\) operations\/s).*/\1/p' "$log")
+		rate=$(sed -n 's/^  elapsed .* \([0-9]*\) committed\/s).*/\1/p' "$log")
 		printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 			"$label" "$attempt" "$valid" "$limit" "$before" "$after" "$drift" "${verdict:-ERROR}" "${rate:-0}" "$log" |
 			tee -a "$OUT/summary.tsv"
@@ -132,7 +132,7 @@ measure() {
 
 mkdir -p "$OUT/calibration"
 [ -f "$OUT/summary.tsv" ] ||
-	printf 'run\tattempt\tcalibration\tlimit_pct\tcalib_before\tcalib_after\tdrift_pct\tverdict\twrites_per_s\tlog\n' >"$OUT/summary.tsv"
+	printf 'run\tattempt\tcalibration\tlimit_pct\tcalib_before\tcalib_after\tdrift_pct\tverdict\tcommitted_per_s\tlog\n' >"$OUT/summary.tsv"
 
 case ${1:-} in
 load)
