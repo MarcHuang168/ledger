@@ -1,6 +1,6 @@
 # Reports of the trigger-cost experiment (10 December 2026)
 
-The output of `scripts/measure.sh trigger-cost` at commit `137dd26`:
+The output of `scripts/measure.sh trigger-cost` at commit `be1441d`:
 the no-fault measurement taken in turns on a copy of the dataset as it is
 and on a copy with the two commit-time balance triggers dropped.
 `docs/FINDINGS.md`, section 17, has the result.

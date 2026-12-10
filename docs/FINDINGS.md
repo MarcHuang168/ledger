@@ -629,7 +629,8 @@ their own PostgreSQL (section 11), and the Makefile's chaos targets address
 the container `ledger-db` by name, which Compose does not create. The comment
 now says what the file is for, and the README mentions it.
 
-Not checked: the image is not built in CI.
+CI builds the image on every push (added on 11 December); it does not
+start it or publish it.
 
 ## 15. Code review: what it found, and what reproduced
 
@@ -729,7 +730,7 @@ Checked in a throwaway database before the documents were changed.
 
 ## 16. Final figures again, with the reviewed code
 
-Taken on 10 December, 20:03 to 21:41, with the code of commit `cdcb841`
+Taken on 10 December, 20:03 to 21:41, with the code of commit `42a1b6a`
 (after the changes of section 15) and the same procedure and template
 database as the second set of section 13. These are the numbers in the
 README. The reports are in `docs/results/2026-12-10`.

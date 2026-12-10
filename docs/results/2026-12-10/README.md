@@ -1,7 +1,7 @@
 # Reports behind the README figures (10 December 2026)
 
 The output of `scripts/measure.sh nofaults` and `scripts/measure.sh faults`
-at commit `cdcb841`, copied from the uncommitted `results/` directory so the
+at commit `42a1b6a`, copied from the uncommitted `results/` directory so the
 figures in the README can be checked. `docs/FINDINGS.md`, section 16,
 describes the session.
 

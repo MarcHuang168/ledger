@@ -49,6 +49,11 @@ jobs:
       - name: Tests with the race detector
         run: make test
 
+      # Only checks that the Dockerfile still builds. The image is not
+      # started and not published.
+      - name: Build the Docker image
+        run: docker build -t ledger:ci .
+
       - name: Fault injection, 5,000 transfers
         run: make chaos-smoke
 

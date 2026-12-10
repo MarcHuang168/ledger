@@ -240,7 +240,7 @@ docs/              DESIGN.md, TESTING.md, FINDINGS.md
 Makefile           the targets used in this README (`make help` lists them)
 Dockerfile         the server image: static binary on distroless
 docker-compose.yml PostgreSQL and the server together
-.github/workflows/ CI: gofmt, go vet, tests with -race, a short chaos run
+.github/workflows/ CI: gofmt, go vet, tests with -race, the Docker image build, a short chaos run
 ```
 
 The server has one dependency: `pgx`, the PostgreSQL driver and connection
