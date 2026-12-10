@@ -152,7 +152,7 @@ top of `cmd/chaos/profiles.go`.
 
 ### Results
 
-Measured on 7 December 2026 with `scripts/measure.sh`; nothing here is an
+Measured on 10 December 2026 with `scripts/measure.sh`; nothing here is an
 estimate. `marketplace` profile on a dataset of 1,000,000 customers, 1,000
 merchants, one fee account and 10,000,000 past payments (1,001,002 accounts,
 21,000,000 transactions, 52,000,000 entries, 13 GB). Every run started from an
@@ -163,18 +163,19 @@ faults switched on:
 
 | | Total of the three runs |
 |---|---|
-| Write operations | 1,500,000 (1,470,078 committed, 29,922 refused for insufficient funds) |
-| Faults injected | 158,050 |
-| - server killed with `SIGKILL` | 585 |
-| - requests lost before the server | 50,066 |
-| - responses lost after the commit | 100,457 |
-| - database connections terminated by PostgreSQL | 6,469 |
-| - database link cut / slowed down | 272 / 201 |
-| Client retries | 353,346 |
-| Requests sent three times at once | 75,396 groups |
+| Write operations | 1,500,000 (1,470,094 committed, 29,906 refused for insufficient funds) |
+| Faults injected | 158,112 |
+| - server killed with `SIGKILL` | 590 |
+| - requests lost before the server | 50,217 |
+| - responses lost after the commit | 100,351 |
+| - database connections terminated by PostgreSQL | 6,470 |
+| - database link cut / slowed down | 287 / 197 |
+| Client retries | 354,533 |
+| Requests sent three times at once | 75,429 groups |
 | Balance drift | 0 cents across 1,001,001 accounts |
 | Transfers committed twice | 0 |
 | Acknowledged transfers missing | 0 |
+| Server answered 500 | 0 times |
 | Reconciliation | clean in all three runs |
 
 **Speed.** Median of three runs, range in brackets. One node; the server, the
@@ -182,32 +183,45 @@ load generator and PostgreSQL share one machine.
 
 | | No faults (200,000 writes per run) | With faults (500,000 writes per run) |
 |---|---|---|
-| Writes/s | 732 (721 to 754) | 475 (467 to 477) |
-| Write latency p50 / p99 | 33 ms / 269 ms | 25 ms / 399 ms |
-| Reads/s, at the same time | 1,463 | 912 |
-| Read latency p50 / p99 | 15 ms / 32 ms | 18 ms / 42 ms |
+| Committed writes/s | 739 (729 to 739) | 466 (462 to 470) |
+| Write latency, end to end, p50 / p95 / p99 | 33 / 164 / 264 ms | 26 / 267 / 833 ms |
+| Write latency, answering attempt only, p50 / p99 | the same | 25 / 384 ms |
+| Reads/s, at the same time | 1,477 | 913 |
+| Read latency p50 / p99 | 14 ms / 31 ms | 18 ms / 41 ms |
 
-With faults the latency includes the client's retries. What limits the
-throughput is the single fee account that every payment credits: on average
-24 to 29 of the server's 32 database connections were waiting for a row lock
-(see "hot accounts" in [docs/DESIGN.md](docs/DESIGN.md)).
+"Committed" counts transfers that were written. With faults the harness also
+sends overdrafts that must be refused (2% of the operations); counting those
+answers too gives 475 operations/s. "End to end" runs from the first time the
+client sends an operation until it has a definite answer, so it includes
+failed attempts, the client's 2 s timeout and the pauses between retries.
+"Answering attempt only" is the one request that got the answer; it is what a
+server-side latency graph would show, and it hides most of what a fault costs
+the caller (p99 384 ms against 833 ms).
+
+What limits the throughput is the single fee account that every payment
+credits: on average 23 to 29 of the server's 32 database connections were
+waiting for a row lock (see "hot accounts" in
+[docs/DESIGN.md](docs/DESIGN.md)).
 
 **Conditions.** Apple M5 Max (18 cores, 64 GB), macOS 27.2; Go 1.27.3;
 PostgreSQL 16.16 with default settings (`fsync` and `synchronous_commit` on)
 in Docker, in a Colima virtual machine with 8 CPUs and 8 GB; 64 concurrent
-clients, 32 database connections, two reads after every write. The machine
-was a desktop in use: other programs took between 0.2 and 2.8 cores. A fixed
-short benchmark ran before and after every run, and a run was discarded and
-repeated when the two differed by more than 5%; that happened to three of
-nine attempts. Over the whole session the benchmark ranged from 5,335 to 5,884
-transfers/s, so differences of less than about 10% between these figures and
-a rerun mean nothing. An earlier set of the same runs that day, taken while
-a video app used about 1.5 cores and before the dataset had been vacuumed,
-gave 697 writes/s without faults and 438 with.
-[docs/FINDINGS.md](docs/FINDINGS.md), section 13, lists every run.
+clients, 32 database connections, two reads after every write. Nobody was
+using the machine, but other programs still took 2 to 4 cores for about 35
+of the first 45 minutes (all of the runs without faults and most of the first
+run with faults) and about 0.3 cores after that. A fixed short benchmark ran
+before and after every run, and a run was discarded and repeated when the two
+differed by more than 5%; that happened to one of seven attempts. Over the
+whole session the benchmark ranged from 5,594 to 6,109 transfers/s, so
+differences of less than about 10% between these figures and a rerun mean
+nothing. [docs/FINDINGS.md](docs/FINDINGS.md), section 16, lists every run,
+and section 13 has two earlier sets taken on 7 December with an older version
+of the harness.
 
-Each run writes `results/chaos-<run>.json` with the full configuration,
-environment and counters.
+The reports these figures were read from are in
+[docs/results/2026-12-10](docs/results/2026-12-10). Each run of the harness
+writes `results/chaos-<run>.json` with the full configuration, environment
+and counters.
 
 ## Layout
 

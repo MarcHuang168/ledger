@@ -1,0 +1,8 @@
+run	attempt	calibration	limit_pct	calib_before	calib_after	drift_pct	verdict	committed_per_s	log
+nofaults-1	1	valid	5	5858	5980	2.1	PASS	739	results/final3/nofaults-1-attempt1.log
+nofaults-2	1	valid	5	5882	5819	1.1	PASS	739	results/final3/nofaults-2-attempt1.log
+nofaults-3	1	valid	5	5594	5797	3.6	PASS	729	results/final3/nofaults-3-attempt1.log
+faults-1	1	valid	5	5858	5665	3.3	PASS	462	results/final3/faults-1-attempt1.log
+faults-2	1	discarded	5	5637	6070	7.7	PASS	467	results/final3/faults-2-attempt1.log
+faults-2	2	valid	5	6091	6109	0.3	PASS	466	results/final3/faults-2-attempt2.log
+faults-3	1	valid	5	6083	6078	0.1	PASS	470	results/final3/faults-3-attempt1.log

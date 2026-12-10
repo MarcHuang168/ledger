@@ -1,0 +1,144 @@
+{
+  "run_id": "8b3c1978",
+  "started_at": "2026-12-10T10:02:46.281832Z",
+  "finished_at": "2026-12-10T10:20:57.555265Z",
+  "environment": {
+    "go": "go1.27.3",
+    "os": "darwin",
+    "arch": "arm64",
+    "cpus": 18,
+    "postgres": "16.16 (Debian 16.16-1.pgdg13+1)",
+    "toxiproxy": "v2.13.0",
+    "postgres_fsync": "on",
+    "postgres_synchronous_commit": "on"
+  },
+  "config": {
+    "profile": "marketplace",
+    "dataset": "big",
+    "operations": 500000,
+    "workers": 64,
+    "uniform_accounts": 0,
+    "marketplace_customers": 1000000,
+    "marketplace_merchants": 1000,
+    "marketplace_fee_accounts": 1,
+    "marketplace_history_payments": 10000000,
+    "reads_per_write": 2,
+    "initial_balance": 1000000,
+    "uniform_max_amount": 0,
+    "uniform_hot_fraction": 0,
+    "overdraft_probability": 0.02,
+    "duplicate_probability": 0.05,
+    "key_reuse_probability": 0.01,
+    "drop_request_probability": 0.01,
+    "drop_response_probability": 0.02,
+    "seed": 1,
+    "no_faults": false,
+    "server_db_max_conns": 32,
+    "kill_server_every": "5s",
+    "terminate_db_connections_every": "7s",
+    "cut_db_link_every": "11s",
+    "cut_db_link_for": "300ms",
+    "slow_db_link_every": "13s",
+    "slow_db_link_for": "3s",
+    "slow_db_link_latency": "150ms",
+    "client_timeout": "2s"
+  },
+  "dataset": {
+    "name": "big",
+    "reused": true,
+    "load_seconds": 0.1,
+    "before_run": {
+      "accounts": 1001002,
+      "transactions": 21000000,
+      "entries": 52000000
+    }
+  },
+  "workload": {
+    "operations": 500000,
+    "succeeded": 490028,
+    "refused_insufficient_funds": 9972,
+    "succeeded_by_kind": {
+      "customer_to_customer": 34151,
+      "payments": 402023,
+      "refunds": 14442,
+      "top_ups": 39412
+    },
+    "http_attempts": 673243,
+    "elapsed_seconds": 1051.959,
+    "operations_per_second": 475.3,
+    "committed_per_second": 465.8,
+    "end_to_end_latency_ms": {
+      "p50": 26.14,
+      "p95": 267.08,
+      "p99": 833.39,
+      "max": 4859.9
+    },
+    "answering_attempt_latency_ms": {
+      "p50": 24.74,
+      "p95": 209.13,
+      "p99": 384.21,
+      "max": 1989.92
+    }
+  },
+  "reads": {
+    "succeeded": 960047,
+    "failed": 39953,
+    "reads_per_second": 912.6,
+    "latency_p50_ms": 17.62,
+    "latency_p99_ms": 41
+  },
+  "server_db_connections_avg": {
+    "between_statements": 2.4,
+    "executing": 0.4,
+    "idle": 1.2,
+    "postgres_internal": 0.2,
+    "row_lock": 23.4
+  },
+  "faults": {
+    "server_kills": 193,
+    "db_connections_terminated": 2174,
+    "db_link_cuts": 94,
+    "db_link_slow_periods": 68,
+    "requests_dropped": 16777,
+    "responses_dropped": 33313,
+    "total_injected": 52619,
+    "duplicate_request_groups": 25142,
+    "key_reuse_probes": 4966,
+    "client_network_errors": 82358,
+    "client_timeouts": 1300,
+    "retryable_responses": 35635,
+    "retries": 117993
+  },
+  "verification": {
+    "reconciliation": {
+      "checked_at": "2026-12-10T10:20:19.771557Z",
+      "accounts": 1001002,
+      "transactions": 21490028,
+      "entries": 53396521,
+      "non_zero_currencies": [],
+      "unbalanced_transactions": [],
+      "balance_drift": [],
+      "negative_balances": [],
+      "ok": true
+    },
+    "accounts_checked": 1001001,
+    "accounts_with_drift": 0,
+    "balance_drift_cents": 0,
+    "acknowledged_operations": 490028,
+    "committed_transactions": 490028,
+    "duplicate_transactions": 0,
+    "lost_operations": 0,
+    "net_balance_cents": 0
+  },
+  "violations": {
+    "mismatched_duplicate_replies": 0,
+    "key_reuse_accepted": 0,
+    "unexpected_answers": 0,
+    "internal_errors": 0,
+    "unresolved_operations": 0,
+    "details": []
+  },
+  "invalid_because": [],
+  "verdict": "PASS",
+  "passed": true
+}

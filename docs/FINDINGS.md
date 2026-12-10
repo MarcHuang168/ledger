@@ -444,7 +444,21 @@ the limit to 8%, and the results state the spread that was seen.
 ## 13. Final figures: marketplace profile, 1,000,000 customers
 
 Taken on 7 December with `scripts/measure.sh` (TESTING.md, "Taking the
-figures in the README"). These are the numbers in the README.
+figures in the README"). These were the numbers in the README until
+10 December; section 16 replaced them.
+
+**Corrected on 10 December, after the code review (section 15).** Two columns
+of this section do not mean what the README said they meant:
+
+- "Writes/s" is operations resolved per second: committed transfers plus the
+  overdrafts the server correctly refused. Without faults there are no
+  refusals and the two are the same. With faults 2% of the operations are
+  refusals, so the committed rate of the second set is about 466 (98% of 475).
+- "Write p50 / p99" is the latency of the one attempt that was answered. It
+  leaves out the attempts that failed before it and the pauses between them.
+  The README said "with faults the latency includes the client's retries".
+  It did not. The harness of that day did not record the whole wait, so
+  these runs cannot be corrected; section 16 has both latencies.
 
 **Dataset.** 1,000,000 customers, 1,000 merchants, one fee account,
 10,000,000 past payments: 1,001,002 accounts, 21,000,000 transactions,
@@ -511,7 +525,7 @@ the faster machine and is 8% above them. The bracket rule compares before
 and after one run. It does not catch a change between runs, so the three
 valid fault runs of this set were not taken in the same machine state.
 
-### Second set: template vacuumed (13:57 to 15:35). These are the README figures.
+### Second set: template vacuumed (13:57 to 15:35). The README figures until 10 December.
 
 Other programs used between 0.2 and 2.8 cores (5-minute averages), most of
 it in bursts between 14:05 and 14:30.
@@ -567,11 +581,15 @@ that met a dead server or a lost response.
 **What the figures say.**
 
 - Faults cost about a third of the throughput (475 against 732) and raise
-  the write p99 from 269 ms to 399 ms. The p50 is lower with faults (25 ms
-  against 33 ms), and the average number of connections waiting for a row
-  lock falls from 28.7 to about 24 of 32. Guess, not tested: clients that
-  are waiting to retry are not queueing for the fee account's row lock, so
-  the queue the others stand in is shorter.
+  the p99 of the answering attempt from 269 ms to 399 ms. The p50 of the
+  answering attempt is lower with faults (25 ms against 33 ms), and the
+  average number of connections waiting for a row lock falls from 28.7 to
+  about 24 of 32. **Wrong as first written:** this bullet compared 25 ms
+  with 33 ms as if both were what the caller waits. With faults the 25 ms
+  leaves the retries out, so the comparison said less than it seemed to.
+  Section 16 measured the whole wait: the p50 is still lower with faults
+  (26 ms against 33 ms), but the p95 and p99 are far higher (267 and 833 ms
+  against 164 and 264 ms). The guess about the cause is in section 16.
 - The single fee account is still the limit, as in section 5: 28.7 of 32
   connections wait for a row lock when there are no faults.
 - Section 5 measured 100,000 customers and 1,000,000 past payments. These
@@ -612,6 +630,175 @@ the container `ledger-db` by name, which Compose does not create. The comment
 now says what the file is for, and the README mentions it.
 
 Not checked: the image is not built in CI.
+
+## 15. Code review: what it found, and what reproduced
+
+A review of the whole repository on 10 December found no accounting error.
+It found three things the harness reported wrongly or not at all, two server
+bugs, three small defects and three sentences in the documents that claimed
+too much. Each server bug was reproduced by a test before it was fixed.
+
+### The harness
+
+**The latency with faults left the retries out.** `send()` timed each
+attempt and reported the one that was answered. An operation that timed out
+after 2 s, paused, and was answered in 25 ms on the second attempt counted
+as 25 ms. The README said the opposite ("with faults the latency includes
+the client's retries"). The harness now records both: end to end, from the
+first attempt to the definite answer, and the answering attempt alone. In
+the smoke run (5,000 operations, all faults) the two are 24.7 and 23.8 ms at
+p50 but 1,549.5 and 297.9 ms at p99. Section 13 is corrected; section 16 has
+the new figures.
+
+**"Writes/s" counted refusals.** The rate was (committed + refused for
+insufficient funds) / elapsed. The report now has both
+`operations_per_second` and `committed_per_second`, and the README uses the
+committed one.
+
+**A 500 was retried and never counted.** A server bug that answered 500 and
+then succeeded on the retry would have passed. 500s are now counted, on
+writes and on reads, and one is enough to fail the run. The server logs of
+both sets of section 13 have no "request failed" line, so none happened
+there. The JSON keys for latency changed with this (`latency_p50_ms` and
+its siblings became `end_to_end_latency_ms` and
+`answering_attempt_latency_ms`), so reports from before and after 10
+December do not have the same shape.
+
+### Bug: text PostgreSQL cannot store was answered with 500
+
+A NUL byte (`"\u0000"` in JSON, `%00` in a URL) or invalid UTF-8 (`%ff`) in
+an account name, a description, an id in the body or the path, or the
+`Idempotency-Key` header reached PostgreSQL, which refused it with SQLSTATE
+22021, and `fail()` turned that into 500 `internal_error`. `TestTextPostgresCannotStoreIsRefused` has 15 such
+requests; all 15 got 500 before the fix and get 400 `invalid_request` after
+it, and the balance the test watches does not move. The fix maps SQLSTATE
+22021 in `fail()`. It does not validate each field by hand: the database is
+the one that knows what it can store, and a field added later is covered
+without anyone remembering to.
+
+### Bug: reconciliation over HTTP timed out on a large database
+
+`GET /admin/reconciliation` ran under `REQUEST_TIMEOUT` (10 s). On a copy of
+the 52-million-entry template:
+
+| | Answer | After |
+|---|---|---|
+| Before the fix | 503 `timeout` | 10.00 s |
+| After the fix, three requests | 200, `ok: true` | 31.5 / 31.2 / 31.3 s |
+| `bin/recon` on the same copy | exit status 0 | 31.2 s |
+
+The route now has its own limit, `RECON_TIMEOUT` (default 5 minutes), and
+the README and DESIGN.md recommend `cmd/recon` for large databases. The
+review quoted about 39 s; that is reconciliation plus the harness's own
+verification. `TestReconciliationHasItsOwnTimeout` sets the request timeout
+to 1 ns and checks that an ordinary request gets 503 and reconciliation 200.
+
+### Three small defects
+
+| Defect | Reproduced | Fix |
+|---|---|---|
+| `store.InTx` paused once more after its last failed attempt, so a caller waited for nothing, and a context cancelled during that pause replaced the real error | `TestInTxDoesNotPauseAfterTheLastAttempt` got `context canceled` in place of the deadlock error | Return straight after the last attempt |
+| `runTx` had no deferred rollback, so a panic in the callback kept the connection | `TestInTxReturnsTheConnectionWhenFnPanics` hung on the old code until its 30 s timeout: closing the pool waits for the leaked connection | `defer tx.Rollback` |
+| `http.Server` had no `ReadTimeout`, so a client could hold a connection open by sending a body slowly | A stalled body against the new binary was answered 400 after 10.0 s | `ReadTimeout` 10 s |
+
+`ReadTimeout` bounds reading the request and nothing else. Tried on a
+scratch server: a handler that runs longer than `ReadTimeout` is not cut
+off, so the 31 s reconciliation is not affected by it.
+
+### Three claims that were too wide
+
+Checked in a throwaway database before the documents were changed.
+
+- **"The database's checks hold even for a client that bypasses the
+  service."** Only for a role that cannot switch them off. As superuser,
+  `ALTER TABLE entries DISABLE TRIGGER` followed by deleting an entry
+  worked, and so did committing a one-sided transaction under
+  `session_replication_role = replica`. A role with only SELECT, INSERT,
+  UPDATE and DELETE got "must be owner of table entries" and "permission
+  denied to set parameter", and both triggers still fired. The service
+  connects as `postgres`, a superuser, in every setup in this repository.
+- **Nothing but the Go code checks what a reversal contains.** A
+  "reversal" inserted directly with other accounts and amounts than the
+  transaction it names committed, and reconciliation does not look.
+- **Idempotency keys are not deleted when they expire.** `Execute` does not
+  look at the expiry; a key is replayed until the purge job deletes it. The
+  job runs once an hour and for the first time after an hour of uptime, so
+  a key lives for its TTL plus up to an hour, and a server restarted more
+  often than hourly never purges. DESIGN.md said keys were deleted on
+  expiry.
+
+## 16. Final figures again, with the reviewed code
+
+Taken on 10 December, 20:03 to 21:41, with the code of commit `cdcb841`
+(after the changes of section 15) and the same procedure and template
+database as the second set of section 13. These are the numbers in the
+README. The reports are in `docs/results/2026-12-10`.
+
+| Run | Calibration before / after | Difference | | Committed/s | Operations/s | Write, end to end, p50 / p95 / p99 | Write, answering attempt, p50 / p99 | Reads/s | Read p50 / p99 |
+|---|---|---|---|---|---|---|---|---|---|
+| no faults 1 | 5858 / 5980 | 2.1% | valid | 739 | 739 | 32.9 / 164 / 264 ms | 32.9 / 264 ms | 1,477 | 14.4 / 31.2 ms |
+| no faults 2 | 5882 / 5819 | 1.1% | valid | 739 | 739 | 33.1 / 163 / 260 ms | 33.1 / 260 ms | 1,477 | 14.4 / 31.1 ms |
+| no faults 3 | 5594 / 5797 | 3.6% | valid | 729 | 729 | 32.8 / 167 / 268 ms | 32.8 / 268 ms | 1,459 | 14.6 / 31.6 ms |
+| faults 1 | 5858 / 5665 | 3.3% | valid | 462 | 471 | 26.7 / 277 / 861 ms | 25.3 / 393 ms | 904 | 18.1 / 42.0 ms |
+| faults 2, first attempt | 5637 / 6070 | 7.7% | discarded | 467 | 477 | 26.3 / 275 / 796 ms | 24.9 / 393 ms | 915 | 17.8 / 41.5 ms |
+| faults 2, second attempt | 6091 / 6109 | 0.3% | valid | 466 | 475 | 26.1 / 267 / 833 ms | 24.7 / 384 ms | 913 | 17.6 / 41.0 ms |
+| faults 3 | 6083 / 6078 | 0.1% | valid | 470 | 479 | 26.1 / 267 / 779 ms | 24.7 / 381 ms | 920 | 17.6 / 40.9 ms |
+
+Medians of the valid runs: 739 committed writes/s without faults (729 to
+739), 466 with (462 to 470). The limit stayed at 5% throughout. The longest
+single wait was 0.76 to 0.85 s without faults and 4.6 to 5.1 s with.
+
+**Faults**, per valid run:
+
+| | faults 1 | faults 2 | faults 3 |
+|---|---|---|---|
+| Committed / refused for insufficient funds | 490,033 / 9,967 | 490,028 / 9,972 | 490,033 / 9,967 |
+| HTTP attempts for the 500,000 operations | 674,073 | 673,243 | 672,970 |
+| Faults injected | 52,814 | 52,619 | 52,679 |
+| Server kills | 202 | 193 | 195 |
+| DB connections terminated | 2,084 | 2,174 | 2,212 |
+| DB link cuts / slow periods | 96 / 64 | 94 / 68 | 97 / 65 |
+| Requests / responses dropped | 16,797 / 33,571 | 16,777 / 33,313 | 16,643 / 33,467 |
+| Client retries (after the client's own timeout) | 118,813 (1,274) | 117,993 (1,300) | 117,727 (1,411) |
+| Duplicate groups / key reuse probes | 25,147 / 4,966 | 25,142 / 4,966 | 25,140 / 4,963 |
+| Reads succeeded / failed | 959,385 / 40,615 | 960,047 / 39,953 | 959,903 / 40,097 |
+| Server answered 500 | 0 | 0 | 0 |
+| Balance drift, duplicates, lost, violations | 0 | 0 | 0 |
+
+All seven runs, the discarded one included, passed verification.
+
+**The machine was not as idle as planned.** Nobody was using it, but the
+sampler (CPU of every process except the harness, the server and the
+virtual machine, every 30 s) shows other programs taking 2 to 4 cores from
+20:03 to 20:23 and again from 20:28 to 20:46, and about 0.3 cores for the
+remaining 55 minutes. The sampler records the total and not which program,
+so what it was is not known. The calibration follows it: 5,594 to 5,980
+while the load was there, 6,070 to 6,109 after. So the three runs without
+faults and "faults 1" were taken on the slower machine and "faults 2" and
+"faults 3" on the faster one. The first attempt of "faults 2" straddles the
+change and is the one the bracket rule discarded.
+
+**Compared with the second set of section 13** (old harness, three days
+earlier, so this is not a comparison in turns): 739 against 732 without
+faults; 475 against 475 operations/s with faults; answering-attempt p99 384
+against 399 ms. All inside the 10% that means nothing here. The changes of
+section 15 were not expected to change the speed and nothing suggests they
+did.
+
+**What the figures say.**
+
+- Faults cost 37% of the committed throughput (466 against 739).
+- Measured as the caller sees it, the tail is where faults cost: p95 267 ms
+  against 164 ms, p99 833 ms against 264 ms. The answering attempt alone
+  (p99 384 ms) shows less than half of that.
+- The p50 is lower with faults even end to end: 26 ms against 33 ms. The
+  average number of connections waiting for a row lock is also lower, 23.4
+  to 24.0 of 32 against 28.7. Guess, not tested: at any moment some of the
+  64 clients are not in the queue for the fee account's row lock. They are
+  pausing before a retry, waiting out the 2 s timeout for a response that
+  was dropped, or waiting for a killed server to come back. The queue the
+  others stand in is shorter, so an operation that meets no fault gets
+  through sooner, and one that meets a fault waits much longer.
 
 ## Open
 
