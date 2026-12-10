@@ -5,6 +5,10 @@
 #   scripts/measure.sh load       load the dataset once into a template database
 #   scripts/measure.sh nofaults   RUNS runs without faults
 #   scripts/measure.sh faults     RUNS runs with every fault on
+#   scripts/measure.sh trigger-cost   RUNS rounds without faults, each with
+#                                 the schema as it is and with the commit-time
+#                                 balance check removed, taken in turns
+#                                 (docs/FINDINGS.md, section 17)
 #
 # Two rules make the runs comparable (docs/FINDINGS.md, sections 9 and 12):
 #
@@ -87,6 +91,13 @@ measure() {
 		sql -c "DROP DATABASE IF EXISTS $RUN_DB WITH (FORCE)" \
 			-c "CREATE DATABASE $RUN_DB TEMPLATE $SEED_DB STRATEGY FILE_COPY"
 		log="$OUT/$label-attempt$attempt.log"
+		# An experiment changes the copy, never the template or the schema
+		# in the repository. What the statements print is kept so that the
+		# state the run started from can be checked afterwards.
+		if [ -n "$copy_sql" ]; then
+			docker exec "$DB_CONTAINER" psql -q -At -v ON_ERROR_STOP=1 -U postgres -d $RUN_DB \
+				-c "$copy_sql" >"$OUT/$label-attempt$attempt.copy-sql.log"
+		fi
 
 		before=$(calibrate)
 		status=0
@@ -130,6 +141,22 @@ measure() {
 	done
 }
 
+# SQL run on each fresh copy before the run that uses it; empty for the
+# README figures.
+copy_sql=
+list_triggers="SELECT 'triggers on the copy: ' || coalesce(string_agg(tgname, ', ' ORDER BY tgname), 'none') FROM pg_trigger WHERE NOT tgisinternal"
+drop_balance_check="DROP TRIGGER transactions_balanced ON transactions; DROP TRIGGER entries_balanced ON entries; $list_triggers"
+
+# balance_check_run ROUND VARIANT
+balance_check_run() {
+	case $2 in
+	with) copy_sql=$list_triggers ;;
+	without) copy_sql=$drop_balance_check ;;
+	esac
+	measure "$2-balance-check-$1" -transfers "$NOFAULT_WRITES" -no-faults
+	copy_sql=
+}
+
 mkdir -p "$OUT/calibration"
 [ -f "$OUT/summary.tsv" ] ||
 	printf 'run\tattempt\tcalibration\tlimit_pct\tcalib_before\tcalib_after\tdrift_pct\tverdict\tcommitted_per_s\tlog\n' >"$OUT/summary.tsv"
@@ -148,8 +175,21 @@ faults)
 		measure "faults-$i" -transfers "$FAULT_WRITES"
 	done
 	;;
+trigger-cost)
+	# The order alternates so that a machine that gets steadily faster or
+	# slower does not favour one variant.
+	for i in $(seq 1 "$RUNS"); do
+		if [ $((i % 2)) = 1 ]; then
+			balance_check_run "$i" with
+			balance_check_run "$i" without
+		else
+			balance_check_run "$i" without
+			balance_check_run "$i" with
+		fi
+	done
+	;;
 *)
-	echo "usage: $0 load|nofaults|faults" >&2
+	echo "usage: $0 load|nofaults|faults|trigger-cost" >&2
 	exit 2
 	;;
 esac
