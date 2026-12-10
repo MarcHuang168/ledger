@@ -23,8 +23,13 @@ client ──► HTTP API ──► idempotency layer ──► ledger core ─�
 | 5 | A request retried with the same `Idempotency-Key` is executed once and gets the first response back | Idempotency record committed in the same database transaction as the ledger write |
 
 Invariants 1, 2 and 4 hold even for a client that bypasses the service and
-writes SQL by hand. The tests in `internal/ledger/schema_test.go` do exactly
-that.
+writes SQL by hand, as long as its database role can not switch the checks
+off: a superuser or the owner of the tables can disable a trigger. The tests
+in `internal/ledger/schema_test.go` write such SQL. Two limits to know about:
+the service in this repository itself connects as the superuser `postgres`,
+and that a reversal's entries mirror the original's is checked by the Go code
+only. Both are spelled out under "Limitations" in
+[docs/DESIGN.md](docs/DESIGN.md).
 
 ## Quick start
 
@@ -68,7 +73,7 @@ curl -s -X POST localhost:8080/transfers \
 | `POST` | `/transactions` | Body: `description`, `entries` (2 to 100 of `account_id`, signed `amount`). For transactions with more than two sides, such as a payment split between a merchant and a fee account. `Idempotency-Key` required. |
 | `POST` | `/transactions/{id}/reverse` | Posts the mirror-image transaction. `Idempotency-Key` required. |
 | `GET`  | `/transactions/{id}` | |
-| `GET`  | `/admin/reconciliation` | Runs all invariant checks and returns the report. |
+| `GET`  | `/admin/reconciliation` | Runs all invariant checks and returns the report. Reads every entry (31 s at 52 million), so it has its own time limit, `RECON_TIMEOUT`, 5 minutes by default. For a large ledger run `cmd/recon` from cron instead. |
 | `GET`  | `/healthz` | |
 
 Errors look like `{"error":{"code":"insufficient_funds","message":"..."}}`.

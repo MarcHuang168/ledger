@@ -140,9 +140,20 @@ whitespace and field order do not matter.
 
 ### Expiry
 
-Keys are deleted after `IDEMPOTENCY_TTL` (24 h by default). After that the
-same key would run again, so the TTL must exceed the longest client retry
-window.
+A key is given an expiry time, `IDEMPOTENCY_TTL` after it was first used
+(24 h by default), and a job in the server deletes expired keys once an
+hour. Two things follow from doing it this way:
+
+- **Expiry takes effect when the row is deleted, not when the time passes.**
+  A request does not look at the expiry time. A key that has expired but has
+  not been deleted yet is still replayed, so a key lives for the TTL plus up
+  to one hour.
+- **The job first runs when the process has been up for an hour.** A server
+  that is restarted more often than that never deletes a key.
+
+Once the row is gone the same key runs the operation again, so the TTL must
+exceed the longest client retry window. The extra hour errs on the safe
+side: a key is never forgotten early.
 
 ## 5. Concurrency
 
@@ -193,7 +204,16 @@ update passes check 3 and fails 1 and 2; a balance edited by hand passes 1 and
 Reconciliation proves the ledger is internally consistent. It cannot prove
 that the right transfers happened: a transfer applied twice is perfectly
 balanced. Detecting that needs an external record of what was requested, which
-is what the chaos harness keeps.
+is what the chaos harness keeps. It also does not look at what a reversal
+contains (section 8).
+
+It reads every entry, so it takes as long as the ledger is big: 31 s at 52
+million entries on the machine in FINDINGS.md. The periodic job in the server
+and `cmd/recon` have no time limit. `GET /admin/reconciliation` is a request
+like any other and needs one; it has its own, `RECON_TIMEOUT` (5 minutes by
+default), because the limit for ordinary requests (`REQUEST_TIMEOUT`, 10 s)
+is shorter than the check takes on a ledger of that size. For a large ledger
+`cmd/recon` from cron is the better tool: no HTTP request has to stay open.
 
 ## 7. Error handling
 
@@ -225,5 +245,25 @@ retry, with its key, resolves it safely.
   change to existing rows and any unbalanced commit, but a client writing SQL
   directly could add a balanced pair of entries to an existing transaction.
   The service has no such code path.
+- **The database's checks bind only a role that cannot switch them off.**
+  "Enforced by the database" (section 3) holds against a role that is neither
+  a superuser nor the owner of the tables. A superuser or the owner can
+  disable a trigger (`ALTER TABLE ... DISABLE TRIGGER`) or drop a constraint,
+  and a superuser can skip all triggers for a session
+  (`SET session_replication_role = replica`); with either, an entry can be
+  deleted and a one-sided transaction committed. A role with only `SELECT`,
+  `INSERT`, `UPDATE` and `DELETE` on the tables is refused both. In this
+  repository the service connects as `postgres`, a superuser that also owns
+  the tables, so here the second layer protects against bugs in the Go code
+  and against mistakes made with plain SQL, not against someone who sets out
+  to get around it. A deployment would create the schema as one role and run
+  the service as another that has only those four privileges.
+- **Only the Go code checks what a reversal contains.** The database
+  guarantees that a transaction is reversed at most once and that the
+  reversal balances. That its entries are the original's with the signs
+  flipped is checked nowhere but in `ledger.Reverse`: a client writing SQL
+  can commit a "reversal" that moves other amounts between other accounts,
+  and reconciliation, which checks each transaction on its own, reports
+  nothing.
 - **No authentication or tenants.** Keys are global. A multi-tenant version
   would scope keys and accounts per tenant.
