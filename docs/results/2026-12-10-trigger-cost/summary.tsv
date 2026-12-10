@@ -1,0 +1,8 @@
+run	attempt	calibration	limit_pct	calib_before	calib_after	drift_pct	verdict	committed_per_s	log
+with-balance-check-1	1	valid	5	6004	6099	1.6	PASS	766	results/triggers/with-balance-check-1-attempt1.log
+without-balance-check-1	1	valid	5	5919	6021	1.7	PASS	781	results/triggers/without-balance-check-1-attempt1.log
+without-balance-check-2	1	valid	5	5941	5766	2.9	PASS	783	results/triggers/without-balance-check-2-attempt1.log
+with-balance-check-2	1	discarded	5	5719	6115	6.9	PASS	750	results/triggers/with-balance-check-2-attempt1.log
+with-balance-check-2	2	valid	5	5932	6034	1.7	PASS	763	results/triggers/with-balance-check-2-attempt2.log
+with-balance-check-3	1	valid	5	5907	6062	2.6	PASS	764	results/triggers/with-balance-check-3-attempt1.log
+without-balance-check-3	1	valid	5	6001	6060	1.0	PASS	786	results/triggers/without-balance-check-3-attempt1.log

@@ -772,7 +772,7 @@ sampler (CPU of every process except the harness, the server and the
 virtual machine, every 30 s) shows other programs taking 2 to 4 cores from
 20:03 to 20:23 and again from 20:28 to 20:46, and about 0.3 cores for the
 remaining 55 minutes. The sampler records the total and not which program,
-so what it was is not known. The calibration follows it: 5,594 to 5,980
+so what it was is not known (section 17 has a guess). The calibration follows it: 5,594 to 5,980
 while the load was there, 6,070 to 6,109 after. So the three runs without
 faults and "faults 1" were taken on the slower machine and "faults 2" and
 "faults 3" on the faster one. The first attempt of "faults 2" straddles the
@@ -800,10 +800,96 @@ did.
   others stand in is shorter, so an operation that meets no fault gets
   through sooner, and one that meets a fault waits much longer.
 
+## 17. The commit-time balance check is not what keeps the fee account locked
+
+The review pointed at `ledger_check_balanced`. It is a deferred constraint
+trigger on `transactions` and on `entries`, for each row: a payment with
+three entries fires it four times at COMMIT, two queries each, while the
+transaction still holds its account row locks. Sections 6 and 10 left most
+of the time a hot row stays locked unexplained, and this had never been
+measured.
+
+**Experiment** (10 December, 21:46 to 22:30, `scripts/measure.sh
+trigger-cost`). Same procedure as section 16 without faults: 200,000 writes
+on a fresh copy of the template, bracketed by the calibration. One variant
+uses the copy as it is. The other first runs, on the copy only,
+
+    DROP TRIGGER transactions_balanced ON transactions;
+    DROP TRIGGER entries_balanced ON entries;
+
+The script lists the triggers left on each copy before the run and the lists
+are as intended for all seven attempts. Three rounds, the variants in turns
+and in alternating order. The schema in the repository is unchanged.
+
+| Round | Variant | Calibration before / after | Difference | | Committed/s | Per fee-account transaction | Write p50 / p99 | Waiting for a row lock (of 32) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | with the check | 6004 / 6099 | 1.6% | valid | 766 | 1.536 ms | 32.3 / 251 ms | 28.8 |
+| 1 | without | 5919 / 6021 | 1.7% | valid | 781 | 1.507 ms | 31.4 / 247 ms | 28.7 |
+| 2 | without | 5941 / 5766 | 2.9% | valid | 783 | 1.502 ms | 31.0 / 246 ms | 28.6 |
+| 2 | with, first attempt | 5719 / 6115 | 6.9% | discarded | 750 | 1.568 ms | 32.3 / 259 ms | 28.7 |
+| 2 | with, second attempt | 5932 / 6034 | 1.7% | valid | 763 | 1.541 ms | 32.3 / 252 ms | 28.7 |
+| 3 | with | 5907 / 6062 | 2.6% | valid | 764 | 1.540 ms | 32.6 / 251 ms | 28.7 |
+| 3 | without | 6001 / 6060 | 1.0% | valid | 786 | 1.497 ms | 31.0 / 246 ms | 28.6 |
+
+"Per fee-account transaction" is the elapsed time divided by the payments
+and refunds committed (both touch the fee account, about 650 a second). With
+28.7 connections always waiting for that row it is the time from one
+transaction getting the row lock to the next one getting it. All seven
+attempts passed verification; without the triggers reconciliation still
+finds every transaction balanced, because the Go code builds them balanced.
+
+**Result.** Median 764 writes/s with the check, 783 without: 2.5% more.
+Per fee-account transaction 1.540 ms against 1.502 ms, so the check
+accounts for about 0.04 ms of 1.54 ms. The review's suspicion is ruled out
+as the main cause: 1.50 ms of the 1.54 are something else.
+
+**How far to trust 2.5%.** It is smaller than the 10% below which sections
+13 and 16 say a difference means nothing, and smaller than the spread of the
+calibration in this session (5,766 to 6,099 over the valid runs, 6%). What
+speaks for it: the runs were taken in turns, the three runs of each variant
+agree within 0.6%, and the two groups do not overlap (763 to 766 against
+781 to 786). So the direction is believed and the size is "2 to 3%". Three
+rounds are not enough to say more.
+
+**The 2.1 ms of section 6 is now about 1.5 ms.** Section 6 counted 470
+payments a second on the smaller dataset before the statements were
+batched. Counted the same way (payments only) these runs give 629 a second,
+1.59 ms each.
+
+**Decision.** The check stays. It is the only thing in the database that
+stops an unbalanced commit, and removing it would buy 2 to 3%.
+
+**What the sampler saw this time.** It now records the three busiest other
+programs. Two things:
+
+- macOS background jobs: `mediaanalysisd` took 1.8 to 2.8 cores from
+  22:04:45 to 22:07:45 and `corespotlightd` and `duetexpertd` 0.7 to 1.8
+  cores in four other samples. The `mediaanalysisd` burst covers the calibration before
+  the discarded attempt (5,719, the lowest of the session) and the attempt's
+  first two minutes. Guess: the unidentified 2 to 4 cores of section 16 were
+  jobs of the same kind, which macOS starts when nobody is using the
+  machine. Not verified; that session did not record program names.
+- `ssh: ... colima/ssh.sock [mux]` used 0.3 of a core during the marketplace
+  runs and 0.7 during the calibration. That is Lima's port forward: every
+  byte between the server on the host and PostgreSQL in the virtual machine
+  goes through an SSH tunnel. It is part of the path being measured, not
+  another program, so the "about 0.3 cores" of other load reported in
+  sections 13 and 16 is mostly this. Whether the tunnel adds to the time a
+  hot row stays locked (each round trip under the lock crosses it twice) is
+  not measured.
+
+The reports are in `docs/results/2026-12-10-trigger-cost`.
+
 ## Open
 
 - Whether the remaining lock waits in the marketplace profile are the popular
-  merchants, and how to shorten the time a hot row stays locked.
+  merchants, and how to shorten the time a hot row stays locked. Ruled out
+  as the main cause so far: the disk flush (section 6, weakly) and the
+  commit-time balance check (section 17, 0.04 of 1.54 ms). Round trips are
+  a good part of it (section 10).
+- Whether Lima's SSH port forward between the host and PostgreSQL adds to
+  each round trip (section 17). Running the server inside the virtual
+  machine, or on Linux with PostgreSQL on the host network, would show it.
 - What limits the database beyond 64 connections.
 - Why identical binaries measured 8% apart forty minutes later (section 9).
   The final figures must be taken with the variants run in turns.
@@ -818,3 +904,7 @@ did.
 - The bracket rule does not catch the machine changing between two runs of
   one set (section 13, first set). Comparing each run's calibration with the
   set's first one would.
+- Why the p50 is lower with faults than without, measured end to end
+  (section 16; the shorter lock queue is measured, the cause is a guess).
+- What used 2 to 4 cores for 35 minutes of the session of section 16
+  (section 17 has a guess: macOS background jobs).

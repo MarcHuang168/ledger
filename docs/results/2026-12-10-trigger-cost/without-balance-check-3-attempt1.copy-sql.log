@@ -1,0 +1,1 @@
+triggers on the copy: entries_append_only, entries_no_truncate, transactions_append_only, transactions_no_truncate

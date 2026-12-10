@@ -204,6 +204,11 @@ wrong (FINDINGS.md, sections 9 and 12).
   becomes 8% for the rest of the session. `summary.tsv` lists every attempt,
   including the discarded ones, and the limit each was judged by.
 
+`scripts/measure.sh trigger-cost` is an experiment, not part of the README
+figures: it takes the no-fault measurement in turns on a copy as it is and
+on a copy with the commit-time balance triggers dropped (FINDINGS.md,
+section 17).
+
 ## Do the tests fail when the code is wrong?
 
 Three mutations were applied to check that the tests can fail:
