@@ -262,3 +262,7 @@ fault injection does and does not cover.
 
 [docs/FINDINGS.md](docs/FINDINGS.md) is the lab notebook: what was measured,
 which guesses turned out wrong, and the bugs found along the way.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
